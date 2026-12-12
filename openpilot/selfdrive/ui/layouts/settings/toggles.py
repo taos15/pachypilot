@@ -1,11 +1,5 @@
 from openpilot.cereal import log
 from openpilot.common.params import Params, UnknownKeyName
-from openpilot.pachypilot.ui.jve_settings import (
-  ACC_ECO_DESCRIPTION, ACC_ECO_OPTIONS, ACC_ECO_TITLE, AUTO_FOLLOW_DESCRIPTION, AUTO_FOLLOW_TITLE,
-  BLINDSPOT_HIGHLIGHT_DESCRIPTION, BLINDSPOT_HIGHLIGHT_PARAM, BLINDSPOT_HIGHLIGHT_TITLE,
-  SLOW_IN_CURVES_DESCRIPTION, SLOW_IN_CURVES_TITLE, STOCK_ACC_POLICY_PARAMS,
-  AUTO_FOLLOW_PARAM, CURVE_PARAM, ECO_PARAM, read_acc_eco, stock_acc_policy_available,
-)
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.list_view import ListItem, multiple_button_item, toggle_item
 from openpilot.system.ui.widgets.scroller_tici import Scroller
@@ -31,10 +25,6 @@ DESCRIPTIONS = {
     "Receive alerts to steer back into the lane when your vehicle drifts over a detected lane line " +
     "without a turn signal activated while driving over 31 mph (50 km/h)."
   ),
-  AUTO_FOLLOW_PARAM: tr_noop(AUTO_FOLLOW_DESCRIPTION),
-  CURVE_PARAM: tr_noop(SLOW_IN_CURVES_DESCRIPTION),
-  ECO_PARAM: tr_noop(ACC_ECO_DESCRIPTION),
-  BLINDSPOT_HIGHLIGHT_PARAM: tr_noop(BLINDSPOT_HIGHLIGHT_DESCRIPTION),
   "AlwaysOnDM": tr_noop("Enable driver monitoring even when openpilot is not engaged."),
   'RecordFront': tr_noop("Upload data from the cabin camera and help improve the driver monitoring algorithm."),
   "IsMetric": tr_noop("Display speed in km/h instead of mph."),
@@ -65,24 +55,6 @@ class TogglesLayout(Widget):
         lambda: tr("Enable Lane Departure Warnings"),
         DESCRIPTIONS["IsLdwEnabled"],
         "warning.png",
-        False,
-      ),
-      AUTO_FOLLOW_PARAM: (
-        lambda: tr(AUTO_FOLLOW_TITLE),
-        DESCRIPTIONS[AUTO_FOLLOW_PARAM],
-        "circled_check.png",
-        False,
-      ),
-      CURVE_PARAM: (
-        lambda: tr(SLOW_IN_CURVES_TITLE),
-        DESCRIPTIONS[CURVE_PARAM],
-        "circled_check.png",
-        False,
-      ),
-      BLINDSPOT_HIGHLIGHT_PARAM: (
-        lambda: tr(BLINDSPOT_HIGHLIGHT_TITLE),
-        DESCRIPTIONS[BLINDSPOT_HIGHLIGHT_PARAM],
-        "circled_check.png",
         False,
       ),
       "AlwaysOnDM": (
@@ -119,16 +91,6 @@ class TogglesLayout(Widget):
       callback=self._set_longitudinal_personality,
       selected_index=self._params.get("LongitudinalPersonality", return_default=True),
       icon="speed_limit.png"
-    )
-
-    self._acc_eco_setting = multiple_button_item(
-      lambda: tr(ACC_ECO_TITLE),
-      lambda: tr(DESCRIPTIONS[ECO_PARAM]),
-      buttons=[lambda option=option: tr(option) for option in ACC_ECO_OPTIONS],
-      button_width=190,
-      callback=self._set_acc_eco,
-      selected_index=read_acc_eco(self._params),
-      icon="speed_limit.png",
     )
 
     self._toggles: dict[str, ListItem] = {}
@@ -172,14 +134,6 @@ class TogglesLayout(Widget):
       if param == "DisengageOnAccelerator":
         self._toggles["LongitudinalPersonality"] = self._long_personality_setting
         self._toggles["InitialCruiseSpeedKph"] = self._initial_cruise_speed
-      if param == AUTO_FOLLOW_PARAM:
-        self._toggles[ECO_PARAM] = self._acc_eco_setting
-
-    for param in STOCK_ACC_POLICY_PARAMS:
-      item = self._toggles[param]
-      item.set_visible(lambda: stock_acc_policy_available(ui_state.CP))
-      item.action_item.set_enabled(ui_state.is_offroad)
-
     self._scroller = Scroller(list(self._toggles.values()), line_separator=True, spacing=0)
 
     ui_state.add_engaged_transition_callback(self._update_toggles)
@@ -205,7 +159,6 @@ class TogglesLayout(Widget):
 
     # TODO: make a param control list item so we don't need to manage internal state as much here
     # refresh toggles from params to mirror external changes
-    self._acc_eco_setting.action_item.set_selected_button(read_acc_eco(self._params))
     for param in self._toggle_defs:
       self._toggles[param].action_item.set_state(self._params.get_bool(param))
 
@@ -218,8 +171,6 @@ class TogglesLayout(Widget):
     self._scroller.render(rect)
 
   def _toggle_callback(self, state: bool, param: str):
-    if param in STOCK_ACC_POLICY_PARAMS and not ui_state.is_offroad():
-      return
     self._params.put_bool(param, state, block=True)
     if param == "IsMetric":
       self._update_toggles()
@@ -229,7 +180,3 @@ class TogglesLayout(Widget):
 
   def _set_longitudinal_personality(self, button_index: int):
     self._params.put("LongitudinalPersonality", button_index, block=True)
-
-  def _set_acc_eco(self, button_index: int):
-    if ui_state.is_offroad() and button_index in (0, 1, 2):
-      self._params.put(ECO_PARAM, button_index, block=True)

@@ -1,4 +1,4 @@
-"""Shared JVE setting metadata and display-preference reads for both UIs."""
+"""Shared PachyPilot/JVE setting metadata and display-preference reads for both UIs."""
 import time
 from typing import Protocol
 
@@ -15,8 +15,37 @@ BLINDSPOT_HIGHLIGHT_DESCRIPTION = "When a vehicle is detected in your blind spot
 BLINDSPOT_HIGHLIGHT_DESCRIPTION_MICI = ("When a vehicle is detected in your blind spot, the adjacent lane line turns bold red.\n" +
                                         "Display only, on by default. No red line does not mean the lane is clear.")
 
-# These are policy preferences only. The experimental feature-activation flags
-# deliberately have no UI here.
+# Experimental activation and policy controls remain visible before vehicle
+# detection so a fresh install never looks like an unmodified upstream UI.
+STOCK_ACC_TEST_TITLE = "Experimental: Stock ACC speed & follow"
+STOCK_ACC_TEST_TITLE_MICI = "experimental: stock ACC\nspeed & follow"
+STOCK_ACC_TEST_DESCRIPTION = (
+  "Experimental and not yet validated. Automatically adjusts factory ACC speed and following distance; " +
+  "factory ACC keeps throttle and brake control."
+)
+LATERAL_TEST_TITLE = "Experimental: Independent steering"
+LATERAL_TEST_TITLE_MICI = "experimental: independent\nsteering"
+LATERAL_TEST_DESCRIPTION = (
+  "Experimental and not yet validated. Steering independently of factory ACC requires a deliberate physical " +
+  "switch action; braking, cancellation, or a fault removes authorization."
+)
+VEHICLE_ELIGIBLE_TITLE = "Vehicle: eligible"
+VEHICLE_NOT_DETECTED_TITLE = "Vehicle: not detected yet"
+VEHICLE_NOT_SUPPORTED_TITLE = "Vehicle: not supported"
+VEHICLE_ELIGIBLE_DESCRIPTION = (
+  "2025 Pacifica Hybrid detected. Experimental and policy settings can be changed while parked and apply on your next drive."
+)
+VEHICLE_NOT_DETECTED_DESCRIPTION = (
+  "Start the car once so PachyPilot can identify a 2025 Pacifica Hybrid. All settings stay visible; " +
+  "experimental and policy controls unlock after detection."
+)
+VEHICLE_NOT_SUPPORTED_DESCRIPTION = (
+  "PachyPilot experimental and policy settings support only the 2025 Pacifica Hybrid. " +
+  "They remain visible but cannot be changed on this vehicle."
+)
+SETTING_INSTRUCTIONS = "Only for a 2025 Pacifica Hybrid. Start the car once for detection. Park to change; applies on your next drive."
+
+# These preferences customize the behavior enabled by STOCK_ACC_TEST_PARAM.
 STOCK_ACC_POLICY_PARAMS = frozenset({AUTO_FOLLOW_PARAM, CURVE_PARAM, ECO_PARAM})
 AUTO_FOLLOW_TITLE = "Auto Follow"
 AUTO_FOLLOW_TITLE_MICI = "auto follow"
@@ -57,6 +86,30 @@ def stock_acc_policy_available(CP) -> bool:
     return is_2025_pacifica_phev(CP)
   except (AttributeError, IndexError):
     return False
+
+
+def vehicle_status(CP) -> tuple[str, str]:
+  """Describe support without hiding controls when CarParams is unavailable."""
+  if CP is None:
+    return VEHICLE_NOT_DETECTED_TITLE, VEHICLE_NOT_DETECTED_DESCRIPTION
+  if stock_acc_policy_available(CP):
+    return VEHICLE_ELIGIBLE_TITLE, VEHICLE_ELIGIBLE_DESCRIPTION
+  return VEHICLE_NOT_SUPPORTED_TITLE, VEHICLE_NOT_SUPPORTED_DESCRIPTION
+
+
+def vehicle_settings_enabled(CP, offroad: bool) -> bool:
+  return offroad and stock_acc_policy_available(CP)
+
+
+def setting_description(description: str, CP) -> str:
+  """Keep the reason a disabled control cannot be used in its own description."""
+  if CP is None:
+    requirement = "Start the car once so PachyPilot can identify a 2025 Pacifica Hybrid."
+  elif not stock_acc_policy_available(CP):
+    requirement = "Available only on a 2025 Pacifica Hybrid."
+  else:
+    requirement = ""
+  return " ".join(part for part in (description, requirement, "Park to change; applies on your next drive.") if part)
 
 
 def read_acc_eco(params: DisplayParams) -> int:

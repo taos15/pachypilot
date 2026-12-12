@@ -15,6 +15,7 @@ POLICY_KEYS = {
   "jvePilot.settings.autoFollow": ["PERSISTENT", "BOOL", '"1"'],
   "jvePilot.settings.slowInCurves": ["PERSISTENT", "BOOL", '"1"'],
 }
+ACTIVATION_KEYS = ("PachyPilotStockAccTest", "PachyPilotLateralTest")
 
 
 class FakeParams:
@@ -79,6 +80,13 @@ class TestParamRegistration(unittest.TestCase):
         entries = re.findall(r'\{"' + re.escape(key) + r'", \{([^}]*)\}\}', header)
         self.assertEqual(len(entries), 1)
         self.assertEqual([part.strip() for part in entries[0].split(",")], expected)
+  def test_experimental_activation_keys_remain_default_off(self):
+    header = (Path(__file__).parents[3] / "common" / "params_keys.h").read_text()
+    for key in ACTIVATION_KEYS:
+      with self.subTest(key=key):
+        entries = re.findall(r'\{"' + re.escape(key) + r'", \{([^}]*)\}\}', header)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual([part.strip() for part in entries[0].split(",")], ["PERSISTENT", "BOOL", '"0"'])
 
 
 class TestStockAccPolicySettings(unittest.TestCase):
@@ -99,6 +107,31 @@ class TestStockAccPolicySettings(unittest.TestCase):
     self.assertTrue(self.settings.stock_acc_policy_available(make_policy_cp()))
     self.assertFalse(self.settings.stock_acc_policy_available(None))
     self.assertFalse(self.settings.stock_acc_policy_available(make_policy_cp(model_year="R")))
+
+  def test_vehicle_status_and_control_gating(self):
+    eligible = make_policy_cp()
+    unsupported = make_policy_cp(model_year="R")
+    self.assertEqual(self.settings.vehicle_status(None)[0], self.settings.VEHICLE_NOT_DETECTED_TITLE)
+    self.assertEqual(self.settings.vehicle_status(eligible)[0], self.settings.VEHICLE_ELIGIBLE_TITLE)
+    self.assertEqual(self.settings.vehicle_status(unsupported)[0], self.settings.VEHICLE_NOT_SUPPORTED_TITLE)
+    for cp, offroad, expected in (
+      (None, True, False),
+      (eligible, True, True),
+      (eligible, False, False),
+      (unsupported, True, False),
+    ):
+      with self.subTest(cp=cp, offroad=offroad):
+        self.assertEqual(self.settings.vehicle_settings_enabled(cp, offroad), expected)
+
+  def test_disabled_setting_descriptions_explain_detection_and_support(self):
+    undetected = self.settings.setting_description("Test setting.", None)
+    unsupported = self.settings.setting_description("Test setting.", make_policy_cp(model_year="R"))
+    eligible = self.settings.setting_description("Test setting.", make_policy_cp())
+    self.assertIn("Start the car once", undetected)
+    self.assertIn("Available only on a 2025 Pacifica Hybrid", unsupported)
+    self.assertNotIn("Start the car once", eligible)
+    for description in (undetected, unsupported, eligible):
+      self.assertIn("applies on your next drive", description)
 
   def test_acc_eco_persisted_values_and_default(self):
     for value in (0, 1, 2, "0", "1", "2"):
