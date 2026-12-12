@@ -102,6 +102,7 @@ void fill_panda_state(cereal::PandaState::Builder &ps, cereal::PandaState::Panda
   ps.setIgnitionLine((health.flags_pkt & HEALTH_FLAG_IGNITION_LINE) != 0U);
   ps.setIgnitionCan((health.flags_pkt & HEALTH_FLAG_IGNITION_CAN) != 0U);
   ps.setControlsAllowed((health.flags_pkt & HEALTH_FLAG_CONTROLS_ALLOWED) != 0U);
+  ps.setPachypilotLateralAllowed((health.flags_pkt & HEALTH_FLAG_PACHYPILOT_LATERAL_ALLOWED) != 0U);
   ps.setTxBufferOverflow(health.tx_buffer_overflow_pkt);
   ps.setRxBufferOverflow(health.rx_buffer_overflow_pkt);
   ps.setPandaType(hw_type);
@@ -244,14 +245,14 @@ void send_peripheral_state(Panda *panda, PubMaster *pm) {
   pm->send("peripheralState", msg);
 }
 
-void process_panda_state(Panda *panda, PubMaster *pm, bool engaged, bool is_onroad, bool spoofing_started) {
+void process_panda_state(Panda *panda, PubMaster *pm, bool engaged, bool pachypilot_lateral_demand, bool is_onroad, bool spoofing_started) {
   auto ignition_opt = send_panda_states(pm, panda, is_onroad, spoofing_started);
   if (!ignition_opt) {
     LOGE("Failed to get ignition_opt");
     return;
   }
 
-  panda->send_heartbeat(engaged);
+  panda->send_heartbeat(engaged, pachypilot_lateral_demand);
 }
 
 void process_peripheral_state(Panda *panda, PubMaster *pm, bool no_fan_control, bool is_onroad) {
@@ -366,7 +367,22 @@ void pandad_run(Panda *panda) {
       if (sm.updated("deviceState")) {
         is_onroad = sm["deviceState"].getDeviceState().getStarted();
       }
-      process_panda_state(panda, &pm, engaged, is_onroad, spoofing_started);
+
+      const auto &selfdrive_event = sm["selfdriveState"];
+      struct timespec monotonic_ts = {};
+      const bool monotonic_time_valid = clock_gettime(CLOCK_MONOTONIC, &monotonic_ts) == 0;
+      const uint64_t now = (monotonic_ts.tv_sec * 1000000000ULL) + monotonic_ts.tv_nsec;
+      const uint64_t selfdrive_state_time = selfdrive_event.getLogMonoTime();
+      const bool selfdrive_state_time_fresh = monotonic_time_valid &&
+                                              (selfdrive_state_time > 0U) &&
+                                              (selfdrive_state_time <= now) &&
+                                              ((now - selfdrive_state_time) < 100000000ULL);
+      const bool pachypilot_lateral_demand = is_onroad &&
+                                             sm.updated("selfdriveState") &&
+                                             sm.allAliveAndValid({"selfdriveState", "deviceState"}) &&
+                                             selfdrive_state_time_fresh &&
+                                             selfdrive_event.getSelfdriveState().getPachypilotLateralDemand();
+      process_panda_state(panda, &pm, engaged, pachypilot_lateral_demand, is_onroad, spoofing_started);
       panda_safety.configureSafetyMode(is_onroad);
     }
 

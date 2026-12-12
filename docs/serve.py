@@ -21,6 +21,13 @@ REPO_URL = "https://github.com/commaai/openpilot/"
 # (title, target) pairs. target is a page path or an absolute URL.
 # A None target marks a section header.
 NAV: list[tuple[str, str | None]] = [
+  ("PachyPilot", None),
+  ("PachyPilot overview", "pachypilot/index.md"),
+  ("Features and scope", "pachypilot/features.md"),
+  ("Install and rollback", "pachypilot/install.md"),
+  ("Validation", "pachypilot/validation.md"),
+  ("Release workflow", "pachypilot/releases.md"),
+  ("Upstream openpilot", None),
   ("What is openpilot?", "index.md"),
   ("How-to", None),
   ("Turn the speed blue", "how-to/turn-the-speed-blue.md"),

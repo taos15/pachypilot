@@ -1,0 +1,2517 @@
+diff --git a/opendbc/car/chrysler/carcontroller.py b/opendbc/car/chrysler/carcontroller.py
+index 23209489a156cc3a22c7a51e93cb8b0dbd0bcb7e..945213c1b682ec94f0f12182ab0f1e1f77e3ae8e 100644
+--- a/opendbc/car/chrysler/carcontroller.py
++++ b/opendbc/car/chrysler/carcontroller.py
+@@ -3,6 +3,7 @@ from opendbc.car import Bus, DT_CTRL
+ from opendbc.car.lateral import apply_meas_steer_torque_limits
+ from opendbc.car.chrysler import chryslercan
+ from opendbc.car.chrysler.values import CUSW_CARS, RAM_CARS, CarControllerParams, ChryslerFlags
++from opendbc.car.chrysler.pachypilot_acc import PachypilotAccController, pachypilot_acc_enabled
+ from opendbc.car.interfaces import CarControllerBase
+ 
+ 
+@@ -18,6 +19,20 @@ class CarController(CarControllerBase):
+ 
+     self.packer = CANPacker(dbc_names[Bus.pt])
+     self.params = CarControllerParams(CP)
++    self._pachypilot_acc: PachypilotAccController | None = None
++
++  def _get_pachypilot_acc_controller(self) -> PachypilotAccController | None:
++    if not pachypilot_acc_enabled(self.CP):
++      self._pachypilot_acc = None
++      return None
++    if self._pachypilot_acc is None:
++      self._pachypilot_acc = PachypilotAccController(self.CP)
++    return self._pachypilot_acc
++
++  def set_pachypilot_cruise_targets(self, *, speed_mps: float | None, gap_bars: int | None, is_metric: bool) -> None:
++    controller = self._get_pachypilot_acc_controller()
++    if controller is not None:
++      controller.set_targets(speed_mps=speed_mps, gap_bars=gap_bars, is_metric=is_metric)
+ 
+   def update(self, CC, CS, now_nanos):
+     can_sends = []
+@@ -25,18 +40,31 @@ class CarController(CarControllerBase):
+     lkas_active = CC.latActive and self.lkas_control_bit_prev
+ 
+     # cruise buttons
+-    if (self.frame - self.last_button_frame) * DT_CTRL > 0.05:
++    stock_button_ready = (self.frame - self.last_button_frame) * DT_CTRL > 0.05
++    pachypilot_acc = self._get_pachypilot_acc_controller()
++    pachypilot_button = pachypilot_acc.update(CC, CS, now_nanos, stock_button_ready) if pachypilot_acc is not None else None
++    if stock_button_ready:
+       das_bus = 2 if self.CP.carFingerprint in RAM_CARS else 0
+ 
+-      # ACC cancellation
++      # ACC cancellation always takes precedence over resume and adapter requests.
+       if CC.cruiseControl.cancel:
+         self.last_button_frame = self.frame
+         can_sends.append(chryslercan.create_cruise_buttons(self.packer, CS.button_counter + 1, das_bus, cancel=True))
++        if pachypilot_acc is not None:
++          CS._pachypilot_acc_note_cruise_button_tx(now_nanos, CS.button_counter + 1, cancel=True)
+ 
+       # ACC resume from standstill
+       elif CC.cruiseControl.resume:
+         self.last_button_frame = self.frame
+         can_sends.append(chryslercan.create_cruise_buttons(self.packer, CS.button_counter + 1, das_bus, resume=True))
++        if pachypilot_acc is not None:
++          CS._pachypilot_acc_note_cruise_button_tx(now_nanos, CS.button_counter + 1, resume=True)
++
++      elif pachypilot_button is not None:
++        button_values = {pachypilot_button: True}
++        can_sends.append(chryslercan.create_cruise_buttons(self.packer, CS.button_counter + 1, das_bus, **button_values))
++        if pachypilot_acc is not None:
++          CS._pachypilot_acc_note_cruise_button_tx(now_nanos, CS.button_counter + 1, **button_values)
+ 
+     # HUD alerts
+     if self.frame % 25 == 0:
+diff --git a/opendbc/car/chrysler/carstate.py b/opendbc/car/chrysler/carstate.py
+index d689865836df5f51b40da3e7304828575ddedab7..35d7ee0c89b8c810f44f583c2dec00c45141cc11 100644
+--- a/opendbc/car/chrysler/carstate.py
++++ b/opendbc/car/chrysler/carstate.py
+@@ -1,6 +1,7 @@
+ from opendbc.can import CANDefine, CANParser
+ from opendbc.car import Bus, create_button_events, structs
+ from opendbc.car.chrysler.values import CUSW_CARS, DBC, STEER_THRESHOLD, RAM_CARS, ChryslerFlags
++from opendbc.car.chrysler.pachypilot_acc import PachypilotAccReadback, PachypilotAccState, pachypilot_acc_enabled
+ from opendbc.car.common.conversions import Conversions as CV
+ from opendbc.car.interfaces import CarStateBase
+ 
+@@ -23,12 +24,14 @@ class CarState(CarStateBase):
+       self.shifter_values = can_define.dv["GEAR"]["PRNDL"]
+ 
+     self.distance_button = 0
++    self._pachypilot_acc: PachypilotAccState | None = None
+ 
+   def update(self, can_parsers) -> structs.CarState:
+     cp = can_parsers[Bus.pt]
+     cp_cam = can_parsers[Bus.cam]
+ 
+     if self.CP.carFingerprint in CUSW_CARS:
++      self._pachypilot_acc = None
+       return self.update_cusw(cp, cp_cam)
+ 
+     ret = structs.CarState()
+@@ -97,6 +100,7 @@ class CarState(CarStateBase):
+     self.lkas_car_model = cp_cam.vl["DAS_6"]["CAR_MODEL"]
+     self.button_counter = cp.vl["CRUISE_BUTTONS"]["COUNTER"]
+ 
++    self._update_pachypilot_acc(cp, cp_cruise)
+     ret.buttonEvents = create_button_events(self.distance_button, prev_distance_button, {1: ButtonType.gapAdjustCruise})
+ 
+     return ret
+@@ -148,6 +152,26 @@ class CarState(CarStateBase):
+ 
+     return ret
+ 
++  def pachypilot_acc_readback(self) -> PachypilotAccReadback | None:
++    if not pachypilot_acc_enabled(self.CP) or self._pachypilot_acc is None:
++      return None
++    return self._pachypilot_acc.readback
++
++  def _pachypilot_acc_note_cruise_button_tx(self, sent_at_ns: int, counter: int, **buttons: bool) -> None:
++    if pachypilot_acc_enabled(self.CP):
++      # The flag may be selected after this tick's state update but before stock cancel/resume is emitted.
++      if self._pachypilot_acc is None:
++        self._pachypilot_acc = PachypilotAccState()
++      self._pachypilot_acc.note_cruise_button_tx(sent_at_ns, counter, **buttons)
++
++  def _update_pachypilot_acc(self, cp, cp_cruise) -> None:
++    if not pachypilot_acc_enabled(self.CP):
++      self._pachypilot_acc = None
++      return
++    if self._pachypilot_acc is None:
++      self._pachypilot_acc = PachypilotAccState()
++    self._pachypilot_acc.update(cp, cp_cruise)
++
+   @staticmethod
+   def get_can_parsers(CP):
+     return {
+diff --git a/opendbc/car/chrysler/chryslercan.py b/opendbc/car/chrysler/chryslercan.py
+index f642c67116a93dd51d5531aaabadd9c862fcd375..7433115b10dacfd0444da7c05b8637eac5deef0d 100644
+--- a/opendbc/car/chrysler/chryslercan.py
++++ b/opendbc/car/chrysler/chryslercan.py
+@@ -63,10 +63,14 @@ def create_lkas_command(packer, CP, apply_torque, lkas_control_bit):
+   return packer.make_can_msg("LKAS_COMMAND", 0, values)
+ 
+ 
+-def create_cruise_buttons(packer, frame, bus, cancel=False, resume=False):
++def create_cruise_buttons(packer, frame, bus, cancel=False, resume=False, accel=False, decel=False, distance_inc=False, distance_dec=False):
+   values = {
+     "ACC_Cancel": cancel,
+     "ACC_Resume": resume,
++    "ACC_Accel": accel,
++    "ACC_Decel": decel,
++    "ACC_Distance_Inc": distance_inc,
++    "ACC_Distance_Dec": distance_dec,
+     "COUNTER": frame % 0x10,
+   }
+   return packer.make_can_msg("CRUISE_BUTTONS", bus, values)
+diff --git a/opendbc/car/chrysler/values.py b/opendbc/car/chrysler/values.py
+index 4ec27c82c8fa52520db4c708c96d673e61569d87..16663e4c971bc4f3e10f0db515e48e2cf6e38450 100644
+--- a/opendbc/car/chrysler/values.py
++++ b/opendbc/car/chrysler/values.py
+@@ -12,6 +12,7 @@ Ecu = CarParams.Ecu
+ class ChryslerSafetyFlags(IntFlag):
+   RAM_DT = 1
+   RAM_HD = 2
++  PACHYPILOT_ACC = 4  # opt-in native ACC button adapter; never set by default
+ 
+ 
+ class ChryslerFlags(IntFlag):
+diff --git a/opendbc/safety/declarations.h b/opendbc/safety/declarations.h
+index 26c1387b76f37858c3e775fb4d5849c0fd26d697..3502eb2026674b1b70edd0b7635d66f33af50057 100644
+--- a/opendbc/safety/declarations.h
++++ b/opendbc/safety/declarations.h
+@@ -250,6 +250,8 @@ uint32_t microsecond_timer_get(void);
+ void safety_tick(void);
+ void safety_heartbeat(bool engaged);
+ void safety_heartbeat_check(void);
++void safety_pachypilot_lateral_heartbeat(bool demand);
++bool safety_pachypilot_lateral_allowed(void);
+ void safety_alternative_experience(int alt_exp);
+ 
+ typedef enum {
+@@ -341,6 +343,46 @@ typedef struct {
+   bool volkswagen_resume_button_prev;
+   bool volkswagen_brake_pedal_switch;
+   bool volkswagen_brake_pressure_detected;
++
++  // Opt-in Chrysler factory-ACC speed/gap adjustment tracking
++  bool chrysler_acc_active;
++  bool chrysler_acc_active_seen;
++  uint32_t chrysler_acc_active_ts;
++  uint32_t chrysler_acc_active_since;
++  bool chrysler_acc_brake_seen;
++  uint32_t chrysler_acc_brake_ts;
++  bool chrysler_acc_gas_seen;
++  uint32_t chrysler_acc_gas_ts;
++  bool chrysler_acc_physical_buttons_seen;
++  uint16_t chrysler_acc_physical_buttons;
++  uint8_t chrysler_acc_physical_counter;
++  uint32_t chrysler_acc_physical_buttons_ts;
++  bool chrysler_acc_operator_override_seen;
++  uint32_t chrysler_acc_operator_override_ts;
++  bool chrysler_acc_physical_sample_used;
++  bool chrysler_acc_adjustment_seen;
++  uint32_t chrysler_acc_adjustment_ts;
++  bool chrysler_acc_stop_latched;
++  bool chrysler_acc_driver_engage_pending;
++  uint32_t chrysler_acc_driver_engage_ts;
++
++  // Opt-in independent Pacifica lateral consent and host-demand lease
++  bool chrysler_lateral_available;
++  bool chrysler_lateral_available_seen;
++  uint32_t chrysler_lateral_available_ts;
++  bool chrysler_lateral_faulted;
++  bool chrysler_lateral_rx_invalid_seen;
++  uint32_t chrysler_lateral_rx_invalid_ts;
++  bool chrysler_lateral_speed_seen;
++  uint32_t chrysler_lateral_speed_ts;
++  bool chrysler_lateral_eps_seen;
++  uint32_t chrysler_lateral_eps_ts;
++  bool chrysler_lateral_main_prev;
++  bool chrysler_lateral_main_pending;
++  uint32_t chrysler_lateral_main_pending_ts;
++  bool chrysler_lateral_ready;
++  bool chrysler_lateral_host_demand;
++  uint32_t chrysler_lateral_host_demand_ts;
+ } SafetyState;
+ 
+ typedef struct {
+@@ -351,6 +393,8 @@ typedef struct {
+   int alternative_experience;
+ 
+   ChryslerPlatform chrysler_platform;
++  bool chrysler_acc_speed_gap;
++  bool chrysler_pachypilot_lateral;
+ 
+   GmHardware gm_hw;
+   const LongitudinalLimits *gm_long_limits;
+diff --git a/opendbc/safety/lateral.h b/opendbc/safety/lateral.h
+index fcb8f70e75e832134e64a356ee6c15f8e080df6c..393c53e6db5b765e8bee824fea8ce065d20c7fec 100644
+--- a/opendbc/safety/lateral.h
++++ b/opendbc/safety/lateral.h
+@@ -70,11 +70,11 @@ static bool rt_torque_rate_limit_check(int val, int val_last, const int MAX_RT_D
+ }
+ 
+ // Safety checks for torque-based steering commands
+-static bool steer_torque_cmd_checks(int desired_torque, bool steer_req, const TorqueSteeringLimits limits) {
++static bool steer_torque_cmd_checks_with_permission(int desired_torque, bool steer_req, const TorqueSteeringLimits limits, bool permission) {
+   bool violation = false;
+   uint32_t ts = safety_ts;
+ 
+-  if (safety.controls_allowed) {
++  if (permission) {
+     // Some safety models support variable torque limit based on vehicle speed
+     int max_torque = limits.max_torque;
+     if (limits.dynamic_max_torque) {
+@@ -109,7 +109,7 @@ static bool steer_torque_cmd_checks(int desired_torque, bool steer_req, const To
+   }
+ 
+   bool torque_requested = desired_torque != 0;
+-  if (!safety.controls_allowed && torque_requested) {
++  if (!permission && torque_requested) {
+     violation = true;
+   }
+ 
+@@ -151,7 +151,7 @@ static bool steer_torque_cmd_checks(int desired_torque, bool steer_req, const To
+   }
+ 
+   // reset to 0 if either controls is not allowed or there's a violation
+-  if (violation || !safety.controls_allowed) {
++  if (violation || !permission) {
+     safety.valid_steer_req_count = 0;
+     safety.invalid_steer_req_count = 0;
+     safety.desired_torque_last = 0;
+@@ -163,6 +163,10 @@ static bool steer_torque_cmd_checks(int desired_torque, bool steer_req, const To
+   return violation;
+ }
+ 
++static bool steer_torque_cmd_checks(int desired_torque, bool steer_req, const TorqueSteeringLimits limits) {
++  return steer_torque_cmd_checks_with_permission(desired_torque, steer_req, limits, safety.controls_allowed);
++}
++
+ static bool rt_angle_rate_limit_check(AngleSteeringLimits limits) {
+   bool violation = false;
+   uint32_t ts = safety_ts;
+diff --git a/opendbc/safety/modes/chrysler.h b/opendbc/safety/modes/chrysler.h
+index 357eb187984bb9abfe38745ba4987c204f5075aa..b3b15f65733455c9bc4e2f62ff8b29c0db2b88bc 100644
+--- a/opendbc/safety/modes/chrysler.h
++++ b/opendbc/safety/modes/chrysler.h
+@@ -36,6 +36,19 @@
+ #define CHRYSLER_RAM_HD_LKAS_COMMAND     0x276
+ #define CHRYSLER_RAM_HD_CRUISE_BUTTONS   0x23A
+ 
++// Opt-in factory-ACC set-speed/follow-gap adjustments on Pacifica. Bits 0 and 1 are platform flags.
++#define CHRYSLER_PARAM_ACC_SPEED_GAP     0x4U
++#define CHRYSLER_PARAM_LATERAL           0x8U
++#define CHRYSLER_ACC_INPUT_TIMEOUT       100000U  // five 50 Hz frames
++#define CHRYSLER_LATERAL_LEASE_TIMEOUT   250000U  // 10 Hz host-demand heartbeat, two missed frames
++#define CHRYSLER_LATERAL_MAIN_TIMEOUT    500000U  // physical Main to factory OFF->ready transition
++#define CHRYSLER_LATERAL_RX_HOLDOFF      250000U  // after any generic RX-invalid event
++#define CHRYSLER_LATERAL_MIN_SPEED       17500    // Pacifica PHEV HIGHER_MIN_STEERING_SPEED: strict > 17.5 m/s
++#define CHRYSLER_ACC_ADJUSTMENT_INTERVAL 50000U   // at most 20 Hz
++#define CHRYSLER_ACC_OPERATOR_HOLDOFF    250000U  // after the last physical button press
++#define CHRYSLER_ACC_ACTIVE_STABLE_TIME  250000U  // continuous ACC_ACTIVE before the first adjustment
++#define CHRYSLER_CRUISE_BUTTON_MASK      0x1DFU
++
+ typedef struct {
+   uint32_t EPS_2;
+   uint32_t ESP_1;
+@@ -79,7 +92,135 @@ static const ChryslerAddrs *chrysler_get_addrs(void) {
+ }
+ 
+ static uint8_t chrysler_get_counter(const CANPacket_t *msg) {
+-  return (uint8_t)(msg->data[6] >> 4);
++  const uint32_t counter_byte = (GET_LEN(msg) == 3U) ? 1U : 6U;
++  return (uint8_t)(msg->data[counter_byte] >> 4);
++}
++
++static bool chrysler_lateral_mode(void) {
++  return (safety_setup.current_safety_mode == SAFETY_CHRYSLER) && safety_setup.chrysler_pachypilot_lateral &&
++         (safety_setup.chrysler_platform == CHRYSLER_PACIFICA);
++}
++
++static void chrysler_lateral_revoke(void) {
++  safety.chrysler_lateral_ready = false;
++  safety.chrysler_lateral_main_pending = false;
++}
++
++static bool chrysler_lateral_host_lease(uint32_t ts) {
++  return safety.chrysler_lateral_host_demand &&
++         (safety_get_ts_elapsed(ts, safety.chrysler_lateral_host_demand_ts) <= CHRYSLER_LATERAL_LEASE_TIMEOUT);
++}
++
++static bool chrysler_lateral_common_valid(uint32_t ts) {
++  const bool available_fresh = safety.chrysler_lateral_available_seen &&
++                               (safety_get_ts_elapsed(ts, safety.chrysler_lateral_available_ts) <= CHRYSLER_ACC_INPUT_TIMEOUT);
++  const bool brake_fresh = safety.chrysler_acc_brake_seen &&
++                           (safety_get_ts_elapsed(ts, safety.chrysler_acc_brake_ts) <= CHRYSLER_ACC_INPUT_TIMEOUT);
++  const bool buttons_fresh = safety.chrysler_acc_physical_buttons_seen &&
++                             (safety_get_ts_elapsed(ts, safety.chrysler_acc_physical_buttons_ts) <= CHRYSLER_ACC_INPUT_TIMEOUT);
++  const bool speed_fresh = safety.chrysler_lateral_speed_seen &&
++                           (safety_get_ts_elapsed(ts, safety.chrysler_lateral_speed_ts) <= CHRYSLER_ACC_INPUT_TIMEOUT);
++  const bool eps_fresh = safety.chrysler_lateral_eps_seen &&
++                         (safety_get_ts_elapsed(ts, safety.chrysler_lateral_eps_ts) <= CHRYSLER_ACC_INPUT_TIMEOUT);
++  const bool rx_valid = !safety.chrysler_lateral_rx_invalid_seen ||
++                        (safety_get_ts_elapsed(ts, safety.chrysler_lateral_rx_invalid_ts) >= CHRYSLER_LATERAL_RX_HOLDOFF);
++  return chrysler_lateral_host_lease(ts) && available_fresh && brake_fresh && buttons_fresh && speed_fresh && eps_fresh && rx_valid &&
++         !safety.brake_pressed && !safety.chrysler_lateral_faulted && !safety.safety_rx_checks_invalid &&
++         !safety.relay_malfunction && ((safety.chrysler_acc_physical_buttons & 0x1U) == 0U);
++}
++
++static bool chrysler_lateral_allowed(uint32_t ts) {
++  bool allowed = false;
++  if (chrysler_lateral_mode()) {
++    const bool valid = chrysler_lateral_common_valid(ts);
++    if (!valid || (safety.chrysler_lateral_ready && !safety.chrysler_lateral_available)) {
++      chrysler_lateral_revoke();
++    }
++    // Readiness may be established while parked; the factory PHEV speed floor applies only to nonzero torque authorization.
++    const bool speed_allowed = safety.vehicle_speed.min > CHRYSLER_LATERAL_MIN_SPEED;
++    allowed = safety.chrysler_lateral_ready && speed_allowed;
++  }
++  return allowed;
++}
++
++static void chrysler_lateral_heartbeat(bool demand, uint32_t ts) {
++  if (chrysler_lateral_mode()) {
++    // A false demand or an expired lease revokes immediately. A new/true demand only supplies a lease; it never supplies consent.
++    if (!demand || (safety.chrysler_lateral_host_demand && !chrysler_lateral_host_lease(ts))) {
++      chrysler_lateral_revoke();
++    }
++    safety.chrysler_lateral_host_demand = demand;
++    if (demand) {
++      safety.chrysler_lateral_host_demand_ts = ts;
++    }
++  }
++}
++
++static void chrysler_lateral_physical_rx(uint16_t buttons, bool had_sample) {
++  if (chrysler_lateral_mode()) {
++    const bool acc_main = (buttons & 0x80U) != 0U;
++    const bool main_rising = had_sample && acc_main && !safety.chrysler_lateral_main_prev;
++    const bool cancel = (buttons & 0x1U) != 0U;
++    const bool cruise_main = (buttons & 0x40U) != 0U;
++    if (cancel || cruise_main || (main_rising && safety.chrysler_lateral_available)) {
++      chrysler_lateral_revoke();
++    } else if (main_rising) {
++      // Preauthorization is required before this edge. The first physical sample and an already-ready ACC cannot arm.
++      if (safety.chrysler_lateral_available_seen && chrysler_lateral_common_valid(safety_ts)) {
++        safety.chrysler_lateral_main_pending = true;
++        safety.chrysler_lateral_main_pending_ts = safety_ts;
++      } else {
++        chrysler_lateral_revoke();
++      }
++    } else if (safety.chrysler_lateral_main_pending &&
++               (safety_get_ts_elapsed(safety_ts, safety.chrysler_lateral_main_pending_ts) > CHRYSLER_LATERAL_MAIN_TIMEOUT)) {
++      chrysler_lateral_revoke();
++    } else {
++      // No edge: retain a valid observer state. SET/RES and speed/gap presses never arm or re-arm lateral permission.
++    }
++    safety.chrysler_lateral_main_prev = acc_main;
++  }
++}
++
++static void chrysler_lateral_das_rx(bool available, bool faulted) {
++  if (chrysler_lateral_mode()) {
++    const bool had_sample = safety.chrysler_lateral_available_seen;
++    const bool was_available = safety.chrysler_lateral_available;
++    safety.chrysler_lateral_available = available;
++    safety.chrysler_lateral_available_seen = true;
++    safety.chrysler_lateral_available_ts = safety_ts;
++    safety.chrysler_lateral_faulted = faulted;
++
++    if ((had_sample && was_available && !available) || faulted) {
++      chrysler_lateral_revoke();
++    }
++
++    const bool ready_rising = had_sample && !was_available && available;
++    if (ready_rising && safety.chrysler_lateral_main_pending) {
++      const bool pending_fresh = safety_get_ts_elapsed(safety_ts, safety.chrysler_lateral_main_pending_ts) <= CHRYSLER_LATERAL_MAIN_TIMEOUT;
++      if (pending_fresh && chrysler_lateral_common_valid(safety_ts)) {
++        safety.chrysler_lateral_ready = true;
++        safety.chrysler_lateral_main_pending = false;
++      } else {
++        chrysler_lateral_revoke();
++      }
++    }
++  }
++}
++
++static void chrysler_acc_physical_stop(void) {
++  if (safety_setup.chrysler_acc_speed_gap) {
++    safety.chrysler_acc_stop_latched = true;
++    safety.chrysler_acc_driver_engage_pending = false;
++  }
++}
++
++static void chrysler_acc_note_stale_session(uint32_t ts) {
++  if (safety.chrysler_acc_active_seen &&
++      (safety_get_ts_elapsed(ts, safety.chrysler_acc_active_ts) > CHRYSLER_ACC_INPUT_TIMEOUT)) {
++    safety.chrysler_acc_stop_latched = true;
++    safety.chrysler_acc_driver_engage_pending = false;
++  }
+ }
+ 
+ static void chrysler_rx_hook(const CANPacket_t *msg) {
+@@ -87,6 +228,10 @@ static void chrysler_rx_hook(const CANPacket_t *msg) {
+   if (msg_matches(msg, chrysler_get_addrs()->EPS_2, 0U)) {
+     int torque_meas_new = from_offset(GET_BYTES_BE(msg, 4, 2) & 0x7FFU, 1024);
+     update_sample(&safety.torque_meas, torque_meas_new);
++    if (safety_setup.chrysler_pachypilot_lateral) {
++      safety.chrysler_lateral_eps_seen = true;
++      safety.chrysler_lateral_eps_ts = safety_ts;
++    }
+   }
+ 
+   // enter controls on rising edge of ACC, exit controls on ACC off
+@@ -94,6 +239,52 @@ static void chrysler_rx_hook(const CANPacket_t *msg) {
+   if (msg_matches(msg, chrysler_get_addrs()->DAS_3, das_3_bus)) {
+     bool cruise_engaged = GET_BIT(msg, 21U);
+     pcm_cruise_check(cruise_engaged);
++    if (safety_setup.chrysler_acc_speed_gap) {
++      const bool stale_session = safety.chrysler_acc_active_seen &&
++                                 (safety_get_ts_elapsed(safety_ts, safety.chrysler_acc_active_ts) > CHRYSLER_ACC_INPUT_TIMEOUT);
++      chrysler_acc_note_stale_session(safety_ts);
++      const bool new_active_session = cruise_engaged && (!safety.chrysler_acc_active || !safety.chrysler_acc_active_seen || stale_session);
++      if (new_active_session) {
++        safety.chrysler_acc_active_since = safety_ts;
++        const bool engage_fresh = safety.chrysler_acc_driver_engage_pending &&
++                                  (safety_get_ts_elapsed(safety_ts, safety.chrysler_acc_driver_engage_ts) <= CHRYSLER_ACC_OPERATOR_HOLDOFF) &&
++                                  safety.chrysler_acc_physical_buttons_seen &&
++                                  (safety_get_ts_elapsed(safety_ts, safety.chrysler_acc_physical_buttons_ts) <= CHRYSLER_ACC_INPUT_TIMEOUT);
++        if (safety.chrysler_acc_stop_latched && engage_fresh) {
++          safety.chrysler_acc_stop_latched = false;
++          safety.chrysler_acc_driver_engage_pending = false;
++        }
++      }
++      safety.chrysler_acc_active = cruise_engaged;
++      safety.chrysler_acc_active_seen = true;
++      safety.chrysler_acc_active_ts = safety_ts;
++    }
++    chrysler_lateral_das_rx(GET_BIT(msg, 20U), ((msg->data[5] >> 6U) & 0x3U) != 0U);
++  }
++
++  // The powertrain bus carries physical switch frames. TX loopback is returned over USB, not through this RX hook;
++  // reject the flags as well so synthetic loopback cannot arm or refresh this prerequisite.
++  const bool pachypilot_enabled = safety_setup.chrysler_acc_speed_gap || safety_setup.chrysler_pachypilot_lateral;
++  if (pachypilot_enabled && msg_matches(msg, CHRYSLER_CRUISE_BUTTONS, 0U, 3U) && !msg->returned && !msg->rejected) {
++    const bool had_physical_sample = safety.chrysler_acc_physical_buttons_seen;
++    safety.chrysler_acc_physical_buttons_seen = true;
++    safety.chrysler_acc_physical_buttons = (uint16_t)(GET_BYTES_LE(msg, 0, 2) & CHRYSLER_CRUISE_BUTTON_MASK);
++    safety.chrysler_acc_physical_counter = (uint8_t)(msg->data[1] >> 4);
++    safety.chrysler_acc_physical_buttons_ts = safety_ts;
++    safety.chrysler_acc_physical_sample_used = false;
++    if (safety.chrysler_acc_physical_buttons != 0U) {
++      safety.chrysler_acc_operator_override_seen = true;
++      safety.chrysler_acc_operator_override_ts = safety_ts;
++    }
++    if ((safety.chrysler_acc_physical_buttons & 0xC1U) != 0U) {
++      chrysler_acc_physical_stop();
++    } else if (safety.chrysler_acc_stop_latched && ((safety.chrysler_acc_physical_buttons & 0x18U) != 0U)) {
++      safety.chrysler_acc_driver_engage_pending = true;
++      safety.chrysler_acc_driver_engage_ts = safety_ts;
++    } else {
++      // Release, speed and gap frames do not clear a latched physical stop.
++    }
++    chrysler_lateral_physical_rx(safety.chrysler_acc_physical_buttons, had_physical_sample);
+   }
+ 
+   // TODO: use the same message for both
+@@ -105,19 +296,68 @@ static void chrysler_rx_hook(const CANPacket_t *msg) {
+     uint32_t speed_l = GET_BYTES_BE(msg, 0, 2) >> 4;
+     uint32_t speed_r = GET_BYTES_BE(msg, 2, 2) >> 4;
+     safety.vehicle_moving = (speed_l | speed_r) != 0U;
++    if (safety_setup.chrysler_pachypilot_lateral) {
++      // SPEED_1.SPEED_LEFT/RIGHT are big-endian 12-bit values, scaled 0.071028 m/s per count (not km/h).
++      const uint32_t speed_sum = speed_l + speed_r;
++      const float speed = (float)speed_sum * 0.5f * 0.071028f;
++      UPDATE_VEHICLE_SPEED(speed);
++      safety.chrysler_lateral_speed_seen = true;
++      safety.chrysler_lateral_speed_ts = safety_ts;
++    }
+   }
+ 
+   // exit controls on rising edge of gas press
+   if (msg_matches(msg, chrysler_get_addrs()->ECM_5, 0U)) {
+     safety.gas_pressed = msg->data[0U] != 0U;
++    if (safety_setup.chrysler_acc_speed_gap) {
++      safety.chrysler_acc_gas_seen = true;
++      safety.chrysler_acc_gas_ts = safety_ts;
++    }
+   }
+ 
+   // exit controls on rising edge of brake press
+   if (msg_matches(msg, chrysler_get_addrs()->ESP_1, 0U)) {
+     safety.brake_pressed = ((msg->data[0U] & 0xFU) >> 2U) == 1U;
++    if (pachypilot_enabled) {
++      safety.chrysler_acc_brake_seen = true;
++      safety.chrysler_acc_brake_ts = safety_ts;
++    }
++    if (safety.brake_pressed) {
++      chrysler_acc_physical_stop();
++      chrysler_lateral_revoke();
++    }
+   }
+ }
+ 
++static bool chrysler_acc_input_fresh(bool seen, uint32_t timestamp) {
++  return seen && (safety_get_ts_elapsed(safety_ts, timestamp) <= CHRYSLER_ACC_INPUT_TIMEOUT);
++}
++
++static bool chrysler_acc_adjustment_allowed(const CANPacket_t *msg, uint32_t buttons) {
++  const bool is_adjustment = (buttons == 0x2U) || (buttons == 0x4U) || (buttons == 0x8U) || (buttons == 0x100U);
++  const bool acc_active = safety.chrysler_acc_active && chrysler_acc_input_fresh(safety.chrysler_acc_active_seen, safety.chrysler_acc_active_ts) &&
++                          (safety_get_ts_elapsed(safety_ts, safety.chrysler_acc_active_since) >= CHRYSLER_ACC_ACTIVE_STABLE_TIME);
++  const bool operator_holdoff_elapsed = !safety.chrysler_acc_operator_override_seen ||
++                                        (safety_get_ts_elapsed(safety_ts, safety.chrysler_acc_operator_override_ts) >= CHRYSLER_ACC_OPERATOR_HOLDOFF);
++  const bool pedals_fresh = chrysler_acc_input_fresh(safety.chrysler_acc_brake_seen, safety.chrysler_acc_brake_ts) &&
++                            chrysler_acc_input_fresh(safety.chrysler_acc_gas_seen, safety.chrysler_acc_gas_ts);
++  const bool buttons_fresh = chrysler_acc_input_fresh(safety.chrysler_acc_physical_buttons_seen, safety.chrysler_acc_physical_buttons_ts);
++  const bool rate_allowed = !safety.chrysler_acc_adjustment_seen ||
++                            (safety_get_ts_elapsed(safety_ts, safety.chrysler_acc_adjustment_ts) >= CHRYSLER_ACC_ADJUSTMENT_INTERVAL);
++  const uint8_t expected_counter = (safety.chrysler_acc_physical_counter + 1U) % 16U;
++  const uint8_t tx_counter = (uint8_t)(msg->data[1] >> 4);
++  const bool valid_msg = (chrysler_compute_checksum(msg) == chrysler_get_checksum(msg)) && (tx_counter == expected_counter);
++  const bool allowed = !safety.chrysler_acc_stop_latched && is_adjustment && safety.controls_allowed && acc_active && pedals_fresh && buttons_fresh &&
++                       !safety.brake_pressed && !safety.gas_pressed && (safety.chrysler_acc_physical_buttons == 0U) && operator_holdoff_elapsed &&
++                       !safety.chrysler_acc_physical_sample_used && rate_allowed && valid_msg;
++  if (allowed) {
++    safety.chrysler_acc_physical_sample_used = true;
++    safety.chrysler_acc_adjustment_seen = true;
++    safety.chrysler_acc_adjustment_ts = safety_ts;
++  }
++  return allowed;
++}
++
+ static bool chrysler_tx_hook(const CANPacket_t *msg) {
+   const TorqueSteeringLimits CHRYSLER_STEERING_LIMITS = {
+     .max_torque = 261,
+@@ -157,16 +397,28 @@ static bool chrysler_tx_hook(const CANPacket_t *msg) {
+                                         (safety_setup.chrysler_platform == CHRYSLER_RAM_DT) ? CHRYSLER_RAM_DT_STEERING_LIMITS : CHRYSLER_RAM_HD_STEERING_LIMITS;
+ 
+     bool steer_req = (safety_setup.chrysler_platform == CHRYSLER_PACIFICA) ? GET_BIT(msg, 4U) : ((msg->data[3] & 0x7U) == 2U);
+-    if (steer_torque_cmd_checks(desired_torque, steer_req, limits)) {
++    // In independent-lateral mode stock controls_allowed is never a fallback after consent is revoked.
++    const bool torque_permission = safety_setup.chrysler_pachypilot_lateral ? chrysler_lateral_allowed(safety_ts) : safety.controls_allowed;
++    if (steer_torque_cmd_checks_with_permission(desired_torque, steer_req, limits, torque_permission)) {
+       tx = false;
+     }
+   }
+ 
+-  // FORCE CANCEL: only the cancel button press is allowed
++  // FORCE CANCEL: cancel retains priority; resume and opt-in ACC adjustments are mutually exclusive
+   if (msg->addr == chrysler_get_addrs()->CRUISE_BUTTONS) {
+-    const bool is_cancel = msg->data[0] == 1U;
+-    const bool is_resume = msg->data[0] == 0x10U;
+-    const bool allowed = is_cancel || (is_resume && safety.controls_allowed);
++    bool allowed;
++    if (!safety_setup.chrysler_acc_speed_gap) {
++      // Preserve the stock policy exactly when the cruise capability is not explicitly selected.
++      const bool is_cancel = msg->data[0] == 1U;
++      const bool is_resume = msg->data[0] == 0x10U;
++      allowed = is_cancel || (is_resume && safety.controls_allowed);
++    } else {
++      chrysler_acc_note_stale_session(safety_ts);
++      const uint32_t buttons = GET_BYTES_LE(msg, 0, 2) & CHRYSLER_CRUISE_BUTTON_MASK;
++      const bool is_cancel = buttons == 0x1U;
++      const bool is_resume = buttons == 0x10U;
++      allowed = is_cancel || (is_resume && safety.controls_allowed && !safety.chrysler_acc_stop_latched) || chrysler_acc_adjustment_allowed(msg, buttons);
++    }
+     if (!allowed) {
+       tx = false;
+     }
+@@ -177,6 +429,7 @@ static bool chrysler_tx_hook(const CANPacket_t *msg) {
+ 
+ static safety_config chrysler_init(uint16_t param) {
+   const uint32_t CHRYSLER_PARAM_RAM_DT = 1U;  // set for Ram DT platform
++  const uint32_t CHRYSLER_PARAM_RAM_HD = 2U;  // set for Ram HD platform
+ 
+   static const RxCheck chrysler_ram_dt_rx_checks[] = {
+     {.msg = {{CHRYSLER_RAM_DT_EPS_2, 0, 8, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+@@ -194,6 +447,15 @@ static safety_config chrysler_init(uint16_t param) {
+     {.msg = {{CHRYSLER_DAS_3, 0, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+   };
+ 
++  static const RxCheck chrysler_acc_rx_checks[] = {
++    {.msg = {{CHRYSLER_EPS_2, 0, 8, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
++    {.msg = {{CHRYSLER_ESP_1, 0, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
++    {.msg = {{514, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
++    {.msg = {{CHRYSLER_ECM_5, 0, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
++    {.msg = {{CHRYSLER_DAS_3, 0, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
++    {.msg = {{CHRYSLER_CRUISE_BUTTONS, 0, 3, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
++  };
++
+   static const CanMsg CHRYSLER_TX_MSGS[] = {
+     {CHRYSLER_CRUISE_BUTTONS, 0, 3, .check_relay = false},
+     {CHRYSLER_LKAS_COMMAND, 0, 6, .check_relay = true},
+@@ -221,13 +483,14 @@ static safety_config chrysler_init(uint16_t param) {
+     {CHRYSLER_RAM_HD_DAS_6, 0, 8, .check_relay = true},
+   };
+ 
+-  const uint32_t CHRYSLER_PARAM_RAM_HD = 2U;  // set for Ram HD platform
+-  bool enable_ram_hd = GET_FLAG(param, CHRYSLER_PARAM_RAM_HD);
+ #endif
+ 
+   safety_config ret;
++  safety_setup.chrysler_acc_speed_gap = false;
++  safety_setup.chrysler_pachypilot_lateral = false;
+ 
+   bool enable_ram_dt = GET_FLAG(param, CHRYSLER_PARAM_RAM_DT);
++  bool enable_ram_hd = GET_FLAG(param, CHRYSLER_PARAM_RAM_HD);
+ 
+   if (enable_ram_dt) {
+     safety_setup.chrysler_platform = CHRYSLER_RAM_DT;
+@@ -239,7 +502,17 @@ static safety_config chrysler_init(uint16_t param) {
+ #endif
+   } else {
+     safety_setup.chrysler_platform = CHRYSLER_PACIFICA;
+-    ret = BUILD_SAFETY_CFG(chrysler_rx_checks, CHRYSLER_TX_MSGS);
++#ifdef ALLOW_DEBUG
++    safety_setup.chrysler_acc_speed_gap = GET_FLAG(param, CHRYSLER_PARAM_ACC_SPEED_GAP);
++    safety_setup.chrysler_pachypilot_lateral = GET_FLAG(param, CHRYSLER_PARAM_LATERAL);
++#else
++    // RAM_HD has no release-mode platform branch, so its flag must explicitly exclude both capabilities.
++    safety_setup.chrysler_acc_speed_gap = GET_FLAG(param, CHRYSLER_PARAM_ACC_SPEED_GAP) && !enable_ram_hd;
++    safety_setup.chrysler_pachypilot_lateral = GET_FLAG(param, CHRYSLER_PARAM_LATERAL) && !enable_ram_hd;
++#endif
++    const bool pachypilot_enabled = safety_setup.chrysler_acc_speed_gap || safety_setup.chrysler_pachypilot_lateral;
++    ret = pachypilot_enabled ? BUILD_SAFETY_CFG(chrysler_acc_rx_checks, CHRYSLER_TX_MSGS) :
++                              BUILD_SAFETY_CFG(chrysler_rx_checks, CHRYSLER_TX_MSGS);
+   }
+   return ret;
+ }
+diff --git a/opendbc/safety/safety.h b/opendbc/safety/safety.h
+index 0a642375236e037f21d646f10a20fe6a98914ba5..a83931cc27ddafaa4f7f0f8bac5e58b37e9c4826 100644
+--- a/opendbc/safety/safety.h
++++ b/opendbc/safety/safety.h
+@@ -181,6 +181,11 @@ static bool rx_msg_safety_check(const CANPacket_t *msg,
+   }
+   bool valid = is_msg_valid(index);
+   if (!valid) {
++    if ((safety_setup.current_safety_mode == SAFETY_CHRYSLER) && safety_setup.chrysler_pachypilot_lateral) {
++      safety.chrysler_lateral_rx_invalid_seen = true;
++      safety.chrysler_lateral_rx_invalid_ts = safety_ts;
++      chrysler_lateral_revoke();
++    }
+     exit_controls();
+   }
+   return valid;
+@@ -409,13 +414,22 @@ bool safety_rx_hook(const CANPacket_t *msg) {
+ }
+ 
+ bool safety_tx_hook(CANPacket_t *msg) {
++  const bool pachypilot_lateral = ((safety_a.setup.current_safety_mode == SAFETY_CHRYSLER) && safety_a.setup.chrysler_pachypilot_lateral) ||
++                                  ((safety_b.setup.current_safety_mode == SAFETY_CHRYSLER) && safety_b.setup.chrysler_pachypilot_lateral);
+   safety_ts = microsecond_timer_get();
+   current_copy = &safety_b;
+   bool allowed_b = tx_hook_copy(msg);
+   current_copy = &safety_a;
+   bool allowed = tx_hook_copy(msg);
+-  (void)safety_redundancy_check(allowed == allowed_b);
+-  return allowed;
++  const bool same = allowed == allowed_b;
++  if (pachypilot_lateral && !same) {
++    current_copy = &safety_b;
++    chrysler_lateral_revoke();
++    current_copy = &safety_a;
++    chrysler_lateral_revoke();
++  }
++  (void)safety_redundancy_check(same);
++  return allowed && (!pachypilot_lateral || same);
+ }
+ 
+ int safety_fwd_hook(int bus_num, int addr) {
+@@ -442,6 +456,31 @@ void safety_heartbeat(bool engaged) {
+   safety_b.state.heartbeat_engaged = engaged;
+ }
+ 
++void safety_pachypilot_lateral_heartbeat(bool demand) {
++  const uint32_t ts = microsecond_timer_get();
++  current_copy = &safety_b;
++  chrysler_lateral_heartbeat(demand, ts);
++  current_copy = &safety_a;
++  chrysler_lateral_heartbeat(demand, ts);
++}
++
++bool safety_pachypilot_lateral_allowed(void) {
++  const uint32_t ts = microsecond_timer_get();
++  current_copy = &safety_b;
++  const bool allowed_b = chrysler_lateral_allowed(ts);
++  current_copy = &safety_a;
++  const bool allowed = chrysler_lateral_allowed(ts);
++  const bool same = allowed == allowed_b;
++  if (!same) {
++    current_copy = &safety_b;
++    chrysler_lateral_revoke();
++    current_copy = &safety_a;
++    chrysler_lateral_revoke();
++  }
++  (void)safety_redundancy_check(same);
++  return same && allowed;
++}
++
+ void safety_alternative_experience(int alt_exp) {
+   safety_a.setup.alternative_experience = alt_exp;
+   safety_b.setup.alternative_experience = alt_exp;
+diff --git a/opendbc/safety/tests/misra/main.c b/opendbc/safety/tests/misra/main.c
+index 891027ef5b3b2b94fdc3e876547b78e720ed5511..3f0ee5085b5851d4db09da9b855e4e96e4ce483d 100644
+--- a/opendbc/safety/tests/misra/main.c
++++ b/opendbc/safety/tests/misra/main.c
+@@ -18,6 +18,8 @@ int main(void) {
+   SAFETY_UNUSED(safety_tick);
+   SAFETY_UNUSED(safety_heartbeat);
+   SAFETY_UNUSED(safety_heartbeat_check);
++  SAFETY_UNUSED(safety_pachypilot_lateral_heartbeat);
++  SAFETY_UNUSED(safety_pachypilot_lateral_allowed);
+   SAFETY_UNUSED(safety_alternative_experience);
+   SAFETY_UNUSED(set_safety_hooks);
+   return 0;
+diff --git a/opendbc/car/chrysler/pachypilot_acc.py b/opendbc/car/chrysler/pachypilot_acc.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd72ab707ac6c91ad69ef142c8cdd54465e5fb23
+--- /dev/null
++++ b/opendbc/car/chrysler/pachypilot_acc.py
+@@ -0,0 +1,387 @@
++import math
++from dataclasses import dataclass
++
++from opendbc.can.parser import MAX_BAD_COUNTER
++from opendbc.car import structs
++from opendbc.car.chrysler.values import CAR, ChryslerSafetyFlags
++from opendbc.car.common.conversions import Conversions as CV
++
++PACHYPILOT_ACC_READBACK_MAX_AGE_NS = 200_000_000
++PACHYPILOT_ACC_ACK_TIMEOUT_NS = 300_000_000
++PACHYPILOT_ACC_COMMAND_INTERVAL_NS = 100_000_000
++PACHYPILOT_ACC_MAX_ATTEMPTS = 3
++PACHYPILOT_ACC_ECHO_TIMEOUT_NS = 500_000_000
++PACHYPILOT_ACC_CARS = frozenset({CAR.CHRYSLER_PACIFICA_2019_HYBRID})
++
++_BUTTON_SIGNALS = (
++  "ACC_Cancel",
++  "ACC_Distance_Dec",
++  "ACC_Accel",
++  "ACC_Decel",
++  "ACC_Resume",
++  "Cruise_OnOff",
++  "ACC_OnOff",
++  "ACC_Distance_Inc",
++)
++_BUTTON_ALIASES = {
++  "ACC_Cancel": "cancel",
++  "ACC_Distance_Dec": "distance_dec",
++  "ACC_Accel": "accel",
++  "ACC_Decel": "decel",
++  "ACC_Resume": "resume",
++  "Cruise_OnOff": "cruise_on_off",
++  "ACC_OnOff": "acc_on_off",
++  "ACC_Distance_Inc": "distance_inc",
++}
++
++
++@dataclass(frozen=True, slots=True)
++class PachypilotAccReadback:
++  observed_at_ns: int
++  follow_distance_bars: int
++  observed_set_speed_mps: float
++  manual_speed_pressed: bool
++  manual_gap_pressed: bool
++  manual_cancel_pressed: bool
++  manual_engage_pressed: bool
++  manual_main_pressed: bool = False
++  physical_observed_at_ns: int = 0
++  das_4_observed_at_ns: int = 0
++  observed_set_speed_mph: float = 0.0
++
++
++@dataclass(frozen=True, slots=True)
++class _PhysicalButtons:
++  observed_at_ns: int
++  values: tuple[bool, ...]
++
++
++@dataclass(frozen=True, slots=True)
++class _TransmittedButtons:
++  sent_at_ns: int
++  counter: int
++  values: tuple[bool, ...]
++
++
++@dataclass(frozen=True, slots=True)
++class _Targets:
++  speed_mps: float | None
++  gap_bars: int | None
++  is_metric: bool
++
++
++@dataclass(slots=True)
++class _Action:
++  button: str
++  targets: _Targets
++  sent_at_ns: int
++  attempts: int = 1
++  baseline: int = 0
++  expected: int = 0
++  speed_baseline: tuple[int, int] | None = None
++  direction: int = 0
++
++
++def pachypilot_acc_enabled(CP: structs.CarParams) -> bool:
++  # card can replace the initial params after constructing CarState/CarController.
++  return (CP.carFingerprint in PACHYPILOT_ACC_CARS and
++          bool(CP.safetyConfigs and (CP.safetyConfigs[0].safetyParam & ChryslerSafetyFlags.PACHYPILOT_ACC)))
++
++
++class PachypilotAccState:
++  """Builds a coherent stock-ACC snapshot, excluding locally transmitted button echoes."""
++
++  def __init__(self):
++    self.readback: PachypilotAccReadback | None = None
++    self._physical_buttons: _PhysicalButtons | None = None
++    self._transmitted_buttons: list[_TransmittedButtons] = []
++    self._cancel_event_at_ns = 0
++    self._main_event_at_ns = 0
++
++  def note_cruise_button_tx(self, sent_at_ns: int, counter: int, **buttons: bool) -> None:
++    values = tuple(bool(buttons.get(_BUTTON_ALIASES[signal], buttons.get(signal, False))) for signal in _BUTTON_SIGNALS)
++    self._transmitted_buttons.append(_TransmittedButtons(sent_at_ns, counter % 0x10, values))
++
++  @staticmethod
++  def _message_state(cp, name: str):
++    msg = cp.dbc.name_to_msg.get(name)
++    if msg is None:
++      return None
++    state = cp.message_states.get(msg.address)
++    if state is None or not state.timestamps or state.counter_fail >= MAX_BAD_COUNTER:
++      return None
++    return state
++
++  @classmethod
++  def _sample_timestamp(cls, cp, name: str, signals: tuple[str, ...]) -> int | None:
++    if cls._message_state(cp, name) is None:
++      return None
++    timestamps = cp.ts_nanos.get(name, {})
++    sample_timestamps = [timestamps.get(signal, 0) for signal in signals]
++    if any(ts <= 0 for ts in sample_timestamps) or len(set(sample_timestamps)) != 1:
++      return None
++    return sample_timestamps[0]
++
++  def _update_physical_buttons(self, cp, now_nanos: int) -> None:
++    self._transmitted_buttons = [tx for tx in self._transmitted_buttons
++                                 if now_nanos - tx.sent_at_ns <= PACHYPILOT_ACC_ECHO_TIMEOUT_NS]
++
++    all_values = cp.vl_all.get("CRUISE_BUTTONS", {})
++    counters = all_values.get("COUNTER", [])
++    if not counters:
++      return
++    if any(len(all_values.get(signal, [])) != len(counters) for signal in _BUTTON_SIGNALS):
++      self._physical_buttons = None
++      return
++
++    state = self._message_state(cp, "CRUISE_BUTTONS")
++    if state is None or len(state.timestamps) < len(counters):
++      self._physical_buttons = None
++      return
++    timestamps = list(state.timestamps)[-len(counters):]
++
++    for i, counter in enumerate(counters):
++      values = tuple(all_values[signal][i] == 1 for signal in _BUTTON_SIGNALS)
++      observed_at_ns = timestamps[i]
++      if values[_BUTTON_SIGNALS.index("ACC_Cancel")]:
++        self._cancel_event_at_ns = observed_at_ns
++      if values[_BUTTON_SIGNALS.index("Cruise_OnOff")] or values[_BUTTON_SIGNALS.index("ACC_OnOff")]:
++        self._main_event_at_ns = observed_at_ns
++      echo = next((tx for tx in self._transmitted_buttons
++                   if observed_at_ns >= tx.sent_at_ns and tx.counter == int(counter) % 0x10 and tx.values == values), None)
++      if echo is not None:
++        self._transmitted_buttons.remove(echo)
++        if (values[_BUTTON_SIGNALS.index("ACC_Cancel")] or values[_BUTTON_SIGNALS.index("Cruise_OnOff")] or
++            values[_BUTTON_SIGNALS.index("ACC_OnOff")]):
++          # Potential driver stop/main-switch evidence is never discarded, even when provenance is ambiguous.
++          self._physical_buttons = _PhysicalButtons(observed_at_ns, values)
++        # Other identical physical presses are deliberately ignored too: their provenance is ambiguous.
++        continue
++      self._physical_buttons = _PhysicalButtons(observed_at_ns, values)
++
++  def update(self, cp, cp_cruise) -> None:
++    self.readback = None
++    now_nanos = max(cp._last_update_nanos, cp_cruise._last_update_nanos)
++    self._update_physical_buttons(cp, now_nanos)
++
++    das_3_ts = self._sample_timestamp(cp_cruise, "DAS_3", ("ACC_AVAILABLE", "ACC_ACTIVE", "ACC_FAULTED"))
++    das_4_ts = self._sample_timestamp(cp_cruise, "DAS_4", ("ACC_SET_SPEED_KPH", "ACC_SET_SPEED_MPH", "ACC_DISTANCE_CONFIG_2", "ACC_STATE"))
++    if das_3_ts is None or das_4_ts is None or self._physical_buttons is None:
++      return
++    if self._message_state(cp, "CRUISE_BUTTONS") is None:
++      return
++
++    cancel_fresh = 0 < self._cancel_event_at_ns <= now_nanos and now_nanos - self._cancel_event_at_ns <= PACHYPILOT_ACC_READBACK_MAX_AGE_NS
++    main_fresh = 0 < self._main_event_at_ns <= now_nanos and now_nanos - self._main_event_at_ns <= PACHYPILOT_ACC_READBACK_MAX_AGE_NS
++    physical_evidence = [self._physical_buttons.observed_at_ns]
++    if cancel_fresh:
++      physical_evidence.append(self._cancel_event_at_ns)
++    if main_fresh:
++      physical_evidence.append(self._main_event_at_ns)
++    observed_at_ns = min(das_3_ts, das_4_ts, *physical_evidence)
++    if observed_at_ns <= 0 or now_nanos < observed_at_ns or now_nanos - observed_at_ns > PACHYPILOT_ACC_READBACK_MAX_AGE_NS:
++      return
++
++    speed_kph = cp_cruise.vl["DAS_4"]["ACC_SET_SPEED_KPH"]
++    speed_mph = cp_cruise.vl["DAS_4"]["ACC_SET_SPEED_MPH"]
++    gap_bars = cp_cruise.vl["DAS_4"]["ACC_DISTANCE_CONFIG_2"]
++    if (not math.isfinite(speed_kph) or speed_kph < 0 or not math.isfinite(speed_mph) or speed_mph < 0 or
++        abs(speed_mph - speed_kph * CV.KPH_TO_MPH) > 0.51 or
++        not math.isfinite(gap_bars) or gap_bars != int(gap_bars) or not 0 <= gap_bars <= 3):
++      return
++
++    buttons = dict(zip(_BUTTON_SIGNALS, self._physical_buttons.values, strict=True))
++    speed_pressed = buttons["ACC_Accel"] or buttons["ACC_Decel"]
++    self.readback = PachypilotAccReadback(
++      observed_at_ns=observed_at_ns,
++      follow_distance_bars=int(gap_bars),
++      observed_set_speed_mps=float(speed_kph * CV.KPH_TO_MS),
++      manual_speed_pressed=speed_pressed,
++      manual_gap_pressed=buttons["ACC_Distance_Inc"] or buttons["ACC_Distance_Dec"],
++      # Incremental speed buttons can also engage stock ACC. Main switches are tracked separately, never as engagement.
++      manual_engage_pressed=buttons["ACC_Resume"] or speed_pressed,
++      # Stop/main presses are fresh events, so press->neutral in one parser batch cannot erase them.
++      manual_cancel_pressed=buttons["ACC_Cancel"] or cancel_fresh,
++      manual_main_pressed=buttons["Cruise_OnOff"] or buttons["ACC_OnOff"] or main_fresh,
++      physical_observed_at_ns=self._physical_buttons.observed_at_ns,
++      das_4_observed_at_ns=das_4_ts,
++      observed_set_speed_mph=float(speed_mph),
++    )
++
++
++class PachypilotAccController:
++  """Converts one-tick targets into acknowledged, one-at-a-time native ACC button requests."""
++
++  def __init__(self, CP: structs.CarParams):
++    self.CP = CP
++    self._targets: _Targets | None = None
++    self._action: _Action | None = None
++    self._last_sent_ns: int | None = None
++    self._latched = False
++    self._stock_acc_engaged = False
++    self._reengagement_pending = False
++
++  def set_targets(self, *, speed_mps: float | None, gap_bars: int | None, is_metric: bool) -> None:
++    valid_speed = speed_mps is None or (not isinstance(speed_mps, bool) and isinstance(speed_mps, int | float) and
++                                        math.isfinite(speed_mps) and speed_mps >= 0)
++    valid_gap = gap_bars is None or (not isinstance(gap_bars, bool) and isinstance(gap_bars, int) and 0 <= gap_bars <= 3)
++    if not valid_speed or not valid_gap or not isinstance(is_metric, bool):
++      # Malformed input revokes permission just like an explicit all-None request.
++      self._targets = _Targets(None, None, True)
++      return
++    self._targets = _Targets(None if speed_mps is None else float(speed_mps), gap_bars, is_metric)
++
++  @staticmethod
++  def _observed_speeds(readback: PachypilotAccReadback) -> tuple[int, int]:
++    return (int(math.floor(readback.observed_set_speed_mps * CV.MS_TO_KPH + 0.5)),
++            int(math.floor(readback.observed_set_speed_mph + 0.5)))
++
++  @staticmethod
++  def _direction(value: float) -> int:
++    return (value > 0) - (value < 0)
++
++  @staticmethod
++  def _speed_progress_allowed(speed_kph: int, speed_mph: int, direction: int, target_mps: float) -> bool:
++    # Treat either displayed unit as the possible native step. Never cross the target under either hypothesis.
++    speeds_mps = (speed_kph * CV.KPH_TO_MS, speed_mph * CV.MPH_TO_MS)
++    if direction > 0:
++      return max(speeds_mps) <= target_mps + 1e-9
++    return min(speeds_mps) >= target_mps - 1e-9
++
++  @classmethod
++  def _speed_command(cls, readback: PachypilotAccReadback, target_mps: float) -> tuple[str, int] | None:
++    # is_metric is only a UI preference: neither it nor coherent DAS_4 values identify the native button unit.
++    speed_kph, speed_mph = cls._observed_speeds(readback)
++    kph_direction = cls._direction(target_mps * CV.MS_TO_KPH - speed_kph)
++    mph_direction = cls._direction(target_mps * CV.MS_TO_MPH - speed_mph)
++    if kph_direction == 0 or kph_direction != mph_direction:
++      return None
++    if not cls._speed_progress_allowed(speed_kph + kph_direction, speed_mph + kph_direction, kph_direction, target_mps):
++      return None
++    return ("accel" if kph_direction > 0 else "decel"), kph_direction
++
++  @classmethod
++  def _valid_speed_ack(cls, action: _Action, readback: PachypilotAccReadback) -> bool:
++    speed_kph, speed_mph = cls._observed_speeds(readback)
++    delta_kph = speed_kph - action.speed_baseline[0]
++    delta_mph = speed_mph - action.speed_baseline[1]
++    direction = action.direction
++    if delta_kph * direction < 0 or delta_mph * direction < 0:
++      return False
++    kph_step = delta_kph == direction and delta_mph in (0, direction)
++    mph_step = delta_mph == direction and delta_kph in (direction, 2 * direction)
++    return ((kph_step or mph_step) and
++            cls._speed_progress_allowed(speed_kph, speed_mph, direction, action.targets.speed_mps))
++
++  def _track_engagement(self, engaged: bool, readback_fresh: bool) -> None:
++    if not readback_fresh:
++      return
++    if not engaged:
++      if self._stock_acc_engaged:
++        self._reengagement_pending = True
++      self._stock_acc_engaged = False
++      self._action = None
++      return
++    if self._reengagement_pending:
++      self._latched = False
++      self._reengagement_pending = False
++    self._stock_acc_engaged = True
++
++  @staticmethod
++  def _matches_permission(targets: _Targets | None, action: _Action) -> bool:
++    if targets is None:
++      return False
++    if action.button.startswith("distance"):
++      return targets.gap_bars == action.targets.gap_bars
++    return targets.speed_mps == action.targets.speed_mps
++
++  def _new_speed_action(self, button: str, targets: _Targets, readback: PachypilotAccReadback,
++                        direction: int, now_nanos: int) -> str:
++    self._action = _Action(button, targets, now_nanos, speed_baseline=self._observed_speeds(readback), direction=direction)
++    self._last_sent_ns = now_nanos
++    return button
++
++  def _new_gap_action(self, button: str, targets: _Targets, baseline: int, expected: int, now_nanos: int) -> str:
++    self._action = _Action(button, targets, now_nanos, baseline=baseline, expected=expected)
++    self._last_sent_ns = now_nanos
++    return button
++
++  def update(self, CC: structs.CarControl, CS, now_nanos: int, button_ready: bool = True) -> str | None:
++    targets, self._targets = self._targets, None
++    readback = CS.pachypilot_acc_readback()
++    readback_fresh = (readback is not None and 0 <= now_nanos - readback.observed_at_ns <= PACHYPILOT_ACC_READBACK_MAX_AGE_NS and
++                      0 < readback.das_4_observed_at_ns <= now_nanos)
++    self._track_engagement(CS.out.cruiseState.enabled, readback_fresh)
++
++    manual_release = readback_fresh and (readback.manual_speed_pressed or readback.manual_gap_pressed or
++                                         readback.manual_engage_pressed)
++    automation_blocked = readback_fresh and (manual_release or readback.manual_cancel_pressed or readback.manual_main_pressed)
++    if manual_release:
++      # Only fresh, non-echo speed/gap/engage inputs can release an automation latch.
++      self._latched = False
++      self._action = None
++
++    # ACK monitoring remains active during pause, target revocation/churn, and transmit throttling.
++    # A value from an old DAS_4 frame cannot resolve the send, even if other readback fields are fresh.
++    if self._action is not None and readback_fresh and not manual_release and readback.das_4_observed_at_ns > self._action.sent_at_ns:
++      action = self._action
++      if action.speed_baseline is not None:
++        observed_speeds = self._observed_speeds(readback)
++        if observed_speeds != action.speed_baseline:
++          self._action = None
++          if not self._valid_speed_ack(action, readback):
++            # Opposing, multi-step, or target-crossing motion is not an acknowledgement.
++            self._latched = True
++      elif readback.follow_distance_bars != action.baseline:
++        self._action = None
++        if readback.follow_distance_bars != action.expected:
++          self._latched = True
++      if (self._action is not None and now_nanos - action.sent_at_ns >= PACHYPILOT_ACC_ACK_TIMEOUT_NS and
++          action.attempts >= PACHYPILOT_ACC_MAX_ATTEMPTS):
++        # Exhaustion is terminal even if the current target changed or permission is absent.
++        self._action = None
++        self._latched = True
++
++    if not button_ready:
++      return None
++
++    stock_acc_ready = (CS.out.cruiseState.enabled and CS.out.cruiseState.available and not CS.out.cruiseState.nonAdaptive and
++                       not CS.out.accFaulted)
++    if (not pachypilot_acc_enabled(self.CP) or not CC.enabled or CC.cruiseControl.cancel or CC.cruiseControl.resume or
++        not stock_acc_ready or CS.out.gasPressed or CS.out.brakePressed or automation_blocked or not readback_fresh):
++      # Loss of current permission suppresses TX but never silently resolves an outstanding send.
++      return None
++    if self._latched:
++      return None
++
++    if self._action is not None:
++      action = self._action
++      if (readback.das_4_observed_at_ns <= action.sent_at_ns or
++          now_nanos - action.sent_at_ns < PACHYPILOT_ACC_ACK_TIMEOUT_NS):
++        return None
++      if not self._matches_permission(targets, action):
++        # Keep the unresolved request and its retry budget until matching permission returns.
++        return None
++      action.attempts += 1
++      action.sent_at_ns = now_nanos
++      self._last_sent_ns = now_nanos
++      return action.button
++
++    if targets is None or (targets.speed_mps is None and targets.gap_bars is None):
++      return None
++    if self._last_sent_ns is not None and now_nanos - self._last_sent_ns < PACHYPILOT_ACC_COMMAND_INTERVAL_NS:
++      return None
++
++    # Speed has deterministic priority; never combine it with a gap function in one frame.
++    if targets.speed_mps is not None:
++      command = self._speed_command(readback, targets.speed_mps)
++      if command is not None:
++        button, direction = command
++        return self._new_speed_action(button, targets, readback, direction, now_nanos)
++
++    if targets.gap_bars is not None and targets.gap_bars != readback.follow_distance_bars:
++      direction = 1 if targets.gap_bars > readback.follow_distance_bars else -1
++      button = "distance_inc" if direction > 0 else "distance_dec"
++      return self._new_gap_action(button, targets, readback.follow_distance_bars, readback.follow_distance_bars + direction, now_nanos)
++
++    return None
+diff --git a/opendbc/car/chrysler/test_pachypilot_acc.py b/opendbc/car/chrysler/test_pachypilot_acc.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..164a6c4283b1b8720c43aac2867a358ba819647e
+--- /dev/null
++++ b/opendbc/car/chrysler/test_pachypilot_acc.py
+@@ -0,0 +1,500 @@
++import unittest
++from dataclasses import FrozenInstanceError
++from types import SimpleNamespace
++
++from opendbc.can import CANPacker
++from opendbc.car import Bus, gen_empty_fingerprint, structs
++from opendbc.car.chrysler.carcontroller import CarController
++from opendbc.car.chrysler.carstate import CarState
++from opendbc.car.chrysler.interface import CarInterface
++from opendbc.car.chrysler.pachypilot_acc import (
++  PACHYPILOT_ACC_ACK_TIMEOUT_NS,
++  PACHYPILOT_ACC_READBACK_MAX_AGE_NS,
++  PachypilotAccController,
++  PachypilotAccReadback,
++)
++from opendbc.car.chrysler.values import CAR, DBC, ChryslerSafetyFlags
++from opendbc.car.common.conversions import Conversions as CV
++
++
++def make_cp(enabled=True, car=CAR.CHRYSLER_PACIFICA_2019_HYBRID):
++  CP = CarInterface.get_params(car, gen_empty_fingerprint(), [], False, False, False)
++  if enabled:
++    CP.safetyConfigs[0].safetyParam |= ChryslerSafetyFlags.PACHYPILOT_ACC.value
++  return CP
++
++
++def make_readback(now_nanos, speed_kph=80., gap=2, **manual):
++  return PachypilotAccReadback(
++    observed_at_ns=now_nanos,
++    follow_distance_bars=gap,
++    observed_set_speed_mps=speed_kph * CV.KPH_TO_MS,
++    manual_speed_pressed=manual.get("manual_speed", False),
++    manual_gap_pressed=manual.get("manual_gap", False),
++    manual_cancel_pressed=manual.get("manual_cancel", False),
++    manual_engage_pressed=manual.get("manual_engage", False),
++    manual_main_pressed=manual.get("manual_main", False),
++    physical_observed_at_ns=manual.get("physical_observed_at_ns", now_nanos),
++    das_4_observed_at_ns=manual.get("das_4_observed_at_ns", now_nanos),
++    observed_set_speed_mph=manual.get("speed_mph", speed_kph * CV.KPH_TO_MPH),
++  )
++
++
++def make_control_state(now_nanos, **kwargs):
++  out = structs.CarState()
++  out.cruiseState.enabled = kwargs.get("engaged", True)
++  out.cruiseState.available = kwargs.get("available", True)
++  out.cruiseState.nonAdaptive = kwargs.get("non_adaptive", False)
++  out.accFaulted = kwargs.get("faulted", False)
++  out.gasPressed = kwargs.get("gas", False)
++  out.brakePressed = kwargs.get("brake", False)
++  readback = make_readback(now_nanos, speed_kph=kwargs.get("speed_kph", 80.), gap=kwargs.get("gap_bars", 2),
++                           manual_speed=kwargs.get("manual_speed", False), manual_gap=kwargs.get("manual_gap", False),
++                           manual_cancel=kwargs.get("manual_cancel", False), manual_engage=kwargs.get("manual_engage", False),
++                           manual_main=kwargs.get("manual_main", False),
++                           physical_observed_at_ns=kwargs.get("physical_observed_at_ns", now_nanos),
++                           das_4_observed_at_ns=kwargs.get("das_4_observed_at_ns", now_nanos),
++                           speed_mph=kwargs.get("speed_mph", kwargs.get("speed_kph", 80.) * CV.KPH_TO_MPH))
++  return SimpleNamespace(out=out, pachypilot_acc_readback=lambda: readback)
++
++
++def make_control(**kwargs):
++  CC = structs.CarControl()
++  CC.enabled = kwargs.get("enabled", True)
++  CC.cruiseControl.cancel = kwargs.get("cancel", False)
++  CC.cruiseControl.resume = kwargs.get("resume", False)
++  return CC
++
++
++class TestPachypilotAccReadback(unittest.TestCase):
++  def setUp(self):
++    self.CP = make_cp()
++    self.CS = CarState(self.CP)
++    self.parsers = CarState.get_can_parsers(self.CP)
++    self.packer = CANPacker(DBC[self.CP.carFingerprint][Bus.pt])
++    # The stock parser lazily subscribes on its first state update.
++    self.CS.update(self.parsers)
++
++  def feed(self, now_nanos, counter=0, speed_kph=80., gap=2, buttons=None, das_4_ts=None, speed_mph=None):
++    buttons = buttons or {}
++    das_3 = self.packer.make_can_msg("DAS_3", 0, {"ACC_AVAILABLE": 1, "ACC_ACTIVE": 1, "COUNTER": counter})
++    speed_mph = round(speed_kph * CV.KPH_TO_MPH) if speed_mph is None else speed_mph
++    das_4 = self.packer.make_can_msg("DAS_4", 0, {"ACC_SET_SPEED_KPH": speed_kph, "ACC_SET_SPEED_MPH": speed_mph,
++                                                  "ACC_DISTANCE_CONFIG_2": gap, "ACC_STATE": 3})
++    cruise = self.packer.make_can_msg("CRUISE_BUTTONS", 0, {"COUNTER": counter, **buttons})
++    if das_4_ts is not None:
++      self.parsers[Bus.pt].update([das_4_ts, [das_4]])
++      messages = [das_3, cruise]
++    else:
++      messages = [das_3, das_4, cruise]
++    self.parsers[Bus.pt].update([now_nanos, messages])
++    self.parsers[Bus.cam].update([now_nanos, []])
++    return self.CS.update(self.parsers)
++
++  def test_coherent_immutable_readback(self):
++    now = 1_000_000_000
++    ret = self.feed(now, speed_kph=80., gap=2, das_4_ts=now - 20_000_000)
++    readback = self.CS.pachypilot_acc_readback()
++    self.assertIsNotNone(readback)
++    self.assertEqual(readback.observed_at_ns, now - 20_000_000)
++    self.assertAlmostEqual(readback.observed_set_speed_mps, ret.cruiseState.speed, delta=1e-6)
++    self.assertEqual(readback.follow_distance_bars, 2)
++    self.assertFalse(readback.manual_speed_pressed)
++    with self.assertRaises(FrozenInstanceError):
++      readback.follow_distance_bars = 3
++
++  def test_incoherent_das_4_speed_units_fail_closed(self):
++    self.feed(1_000_000_000, speed_kph=80., speed_mph=0.)
++    self.assertIsNone(self.CS.pachypilot_acc_readback())
++
++  def test_manual_buttons_and_separate_main_switch(self):
++    now = 1_000_000_000
++    self.feed(now, buttons={"ACC_Accel": 1, "ACC_Distance_Inc": 1, "ACC_Cancel": 1})
++    readback = self.CS.pachypilot_acc_readback()
++    self.assertTrue(readback.manual_speed_pressed)
++    self.assertTrue(readback.manual_gap_pressed)
++    self.assertTrue(readback.manual_cancel_pressed)
++    self.assertTrue(readback.manual_engage_pressed)
++
++    self.feed(now + 20_000_000, counter=1, buttons={"ACC_Distance_Dec": 1, "ACC_Resume": 1})
++    readback = self.CS.pachypilot_acc_readback()
++    self.assertTrue(readback.manual_gap_pressed)
++    self.assertTrue(readback.manual_engage_pressed)
++    self.assertFalse(readback.manual_speed_pressed)
++
++    for button in ("ACC_OnOff", "Cruise_OnOff"):
++      self.feed(now + 40_000_000 + 20_000_000 * (button == "Cruise_OnOff"), counter=2 + (button == "Cruise_OnOff"), buttons={button: 1})
++      readback = self.CS.pachypilot_acc_readback()
++      self.assertFalse(readback.manual_speed_pressed)
++      self.assertFalse(readback.manual_gap_pressed)
++      self.assertTrue(readback.manual_cancel_pressed)  # conservative fresh stop-event hold
++      self.assertFalse(readback.manual_engage_pressed)
++      self.assertTrue(readback.manual_main_pressed)
++
++  def test_ambiguous_stop_press_release_same_batch_is_retained(self):
++    now = 1_000_000_000
++    self.feed(now)
++    self.CS._pachypilot_acc_note_cruise_button_tx(now + 10_000_000, 1, cancel=True, acc_on_off=True)
++    press_at = now + 20_000_000
++    messages = [
++      self.packer.make_can_msg("DAS_3", 0, {"ACC_AVAILABLE": 1, "ACC_ACTIVE": 1, "COUNTER": 1}),
++      self.packer.make_can_msg("DAS_4", 0, {"ACC_SET_SPEED_KPH": 80, "ACC_SET_SPEED_MPH": 50, "ACC_DISTANCE_CONFIG_2": 2, "ACC_STATE": 3}),
++      self.packer.make_can_msg("CRUISE_BUTTONS", 0, {"COUNTER": 1, "ACC_Cancel": 1, "ACC_OnOff": 1}),
++      self.packer.make_can_msg("CRUISE_BUTTONS", 0, {"COUNTER": 2}),
++    ]
++    self.parsers[Bus.pt].update([press_at, messages])
++    self.parsers[Bus.cam].update([press_at, []])
++    self.CS.update(self.parsers)
++    readback = self.CS.pachypilot_acc_readback()
++    self.assertTrue(readback.manual_cancel_pressed)
++    self.assertTrue(readback.manual_main_pressed)
++    self.assertEqual(readback.physical_observed_at_ns, press_at)
++
++    neutral_at = press_at + 20_000_000
++    self.feed(neutral_at, counter=3)
++    readback = self.CS.pachypilot_acc_readback()
++    self.assertTrue(readback.manual_cancel_pressed)
++    self.assertTrue(readback.manual_main_pressed)
++    self.assertEqual(readback.physical_observed_at_ns, neutral_at)
++    self.assertEqual(readback.observed_at_ns, press_at)
++
++    self.feed(press_at + PACHYPILOT_ACC_READBACK_MAX_AGE_NS + 1, counter=4)
++    readback = self.CS.pachypilot_acc_readback()
++    self.assertFalse(readback.manual_cancel_pressed)
++    self.assertFalse(readback.manual_main_pressed)
++
++  def test_stale_readback_fails_closed(self):
++    now = 1_000_000_000
++    self.feed(now)
++    self.assertIsNotNone(self.CS.pachypilot_acc_readback())
++    stale_at = now + PACHYPILOT_ACC_READBACK_MAX_AGE_NS + 1
++    self.parsers[Bus.pt].update([stale_at, []])
++    self.parsers[Bus.cam].update([stale_at, []])
++    self.CS.update(self.parsers)
++    self.assertIsNone(self.CS.pachypilot_acc_readback())
++
++  def test_matching_echo_is_not_physical_but_cancel_is_stop_evidence(self):
++    now = 1_000_000_000
++    self.feed(now)
++    self.CS._pachypilot_acc_note_cruise_button_tx(now + 1, 1, accel=True)
++    self.feed(now + 20_000_000, counter=1, buttons={"ACC_Accel": 1})
++    readback = self.CS.pachypilot_acc_readback()
++    self.assertFalse(readback.manual_speed_pressed)
++    self.assertFalse(readback.manual_engage_pressed)
++    self.assertEqual(readback.observed_at_ns, now)
++
++    self.CS._pachypilot_acc_note_cruise_button_tx(now + 21_000_000, 2, cancel=True)
++    self.feed(now + 40_000_000, counter=2, buttons={"ACC_Cancel": 1})
++    self.assertTrue(self.CS.pachypilot_acc_readback().manual_cancel_pressed)
++
++    for counter, button, alias in ((3, "ACC_OnOff", "acc_on_off"), (4, "Cruise_OnOff", "cruise_on_off")):
++      self.CS._pachypilot_acc_note_cruise_button_tx(now + (counter + 1) * 10_000_000, counter, **{alias: True})
++      self.feed(now + (counter + 1) * 10_000_000 + 1, counter=counter, buttons={button: 1})
++      readback = self.CS.pachypilot_acc_readback()
++      self.assertTrue(readback.manual_main_pressed)
++      self.assertFalse(readback.manual_engage_pressed)
++
++  def test_mid_cycle_opt_in_still_filters_stock_resume_echo(self):
++    now = 1_000_000_000
++    self.CP.safetyConfigs[0].safetyParam &= ~ChryslerSafetyFlags.PACHYPILOT_ACC.value
++    self.CS.update(self.parsers)
++    self.CP.safetyConfigs[0].safetyParam |= ChryslerSafetyFlags.PACHYPILOT_ACC.value
++    self.CS._pachypilot_acc_note_cruise_button_tx(now, 1, resume=True)
++    self.feed(now, counter=1, buttons={"ACC_Resume": 1})
++    self.assertIsNone(self.CS.pachypilot_acc_readback())
++    self.feed(now + 20_000_000, counter=2)
++    self.assertFalse(self.CS.pachypilot_acc_readback().manual_engage_pressed)
++
++  def test_lazy_opt_in_does_not_change_parser_subscriptions_or_validity(self):
++    stock_CP = make_cp(enabled=False)
++    stock_CS = CarState(stock_CP)
++    stock_parsers = CarState.get_can_parsers(stock_CP)
++    self.assertIsNone(stock_CS.pachypilot_acc_readback())
++    enabled_parsers = CarState.get_can_parsers(self.CP)
++    self.assertEqual({bus: cp.addresses for bus, cp in stock_parsers.items()}, {bus: cp.addresses for bus, cp in enabled_parsers.items()})
++
++    now = 1_000_000_000
++    self.feed(now)
++    stock_packer = CANPacker(DBC[stock_CP.carFingerprint][Bus.pt])
++    stock_messages = [
++      stock_packer.make_can_msg("DAS_3", 0, {"ACC_AVAILABLE": 1, "ACC_ACTIVE": 1}),
++      stock_packer.make_can_msg("DAS_4", 0, {"ACC_SET_SPEED_KPH": 80, "ACC_SET_SPEED_MPH": 50, "ACC_DISTANCE_CONFIG_2": 2}),
++      stock_packer.make_can_msg("CRUISE_BUTTONS", 0, {}),
++    ]
++    stock_CS.update(stock_parsers)
++    stock_parsers[Bus.pt].update([now, stock_messages])
++    stock_parsers[Bus.cam].update([now, []])
++    stock_CS.update(stock_parsers)
++    self.assertEqual({bus: cp.addresses for bus, cp in stock_parsers.items()}, {bus: cp.addresses for bus, cp in self.parsers.items()})
++    self.assertEqual({bus: cp.can_valid for bus, cp in stock_parsers.items()}, {bus: cp.can_valid for bus, cp in self.parsers.items()})
++
++
++class TestPachypilotAccController(unittest.TestCase):
++  def setUp(self):
++    self.CP = make_cp()
++    self.controller = PachypilotAccController(self.CP)
++    self.now = 1_000_000_000
++
++  def update(self, targets=None, CS=None, CC=None, now=None, button_ready=True):
++    if targets is not None:
++      self.controller.set_targets(**targets)
++    return self.controller.update(CC or make_control(), CS or make_control_state(self.now),
++                                  self.now if now is None else now, button_ready)
++
++  def test_one_function_and_unit_ambiguous_acknowledgement(self):
++    targets = {"speed_mps": 51 * CV.MPH_TO_MS, "gap_bars": 0, "is_metric": False}
++    self.assertEqual(self.update(targets), "accel")
++    self.assertIsNone(self.update(now=self.now + 10_000_000))
++    CS = make_control_state(self.now + 100_000_000, speed_kph=82., speed_mph=51.)
++    self.assertEqual(self.update(targets, CS=CS, now=self.now + 100_000_000), "distance_dec")
++
++  def test_speed_step_is_cap_safe_under_both_unit_hypotheses(self):
++    self.assertIsNone(self.update({"speed_mps": 80.9 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}))
++    self.assertIsNone(self.update({"speed_mps": 50.9 * CV.MPH_TO_MS, "gap_bars": None, "is_metric": False}))
++    self.assertEqual(self.update({"speed_mps": 51. * CV.MPH_TO_MS, "gap_bars": None, "is_metric": False}), "accel")
++
++  def test_unit_direction_disagreement_blocks_new_send(self):
++    # 80.1 kph is above the displayed 80 kph, but below the displayed 50 mph.
++    self.assertIsNone(self.update({"speed_mps": 80.1 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}))
++    self.assertEqual(self.update({"speed_mps": 51. * CV.MPH_TO_MS, "gap_bars": None, "is_metric": False}), "accel")
++
++  def test_ack_requires_new_das_4_sample_after_send(self):
++    targets = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    self.assertEqual(self.update(targets), "accel")
++    self.now += 50_000_000
++    old_sample = make_control_state(self.now, speed_kph=81., das_4_observed_at_ns=1_000_000_000)
++    self.assertIsNone(self.update(targets, CS=old_sample))
++    self.assertIsNotNone(self.controller._action)
++    self.now += 50_000_000
++    new_sample = make_control_state(self.now, speed_kph=81., das_4_observed_at_ns=self.now)
++    self.assertIsNone(self.update(CS=new_sample))
++    self.assertIsNone(self.controller._action)
++
++  def test_gap_ack_requires_new_das_4_sample_after_send(self):
++    targets = {"speed_mps": None, "gap_bars": 1, "is_metric": True}
++    self.assertEqual(self.update(targets), "distance_dec")
++    self.now += 50_000_000
++    old_sample = make_control_state(self.now, gap_bars=1, das_4_observed_at_ns=1_000_000_000)
++    self.assertIsNone(self.update(targets, CS=old_sample))
++    self.assertIsNotNone(self.controller._action)
++    self.now += 50_000_000
++    new_sample = make_control_state(self.now, gap_bars=1, das_4_observed_at_ns=self.now)
++    self.assertIsNone(self.update(targets, CS=new_sample))
++    self.assertIsNone(self.controller._action)
++
++  def test_pause_with_no_ack_preserves_send_and_matching_permission_allows_retry(self):
++    targets = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    self.assertEqual(self.update(targets), "accel")
++    self.now += PACHYPILOT_ACC_ACK_TIMEOUT_NS
++    paused = make_control(enabled=False)
++    self.assertIsNone(self.update(targets, CC=paused))
++    self.assertIsNotNone(self.controller._action)
++    self.assertEqual(self.controller._action.attempts, 1)
++    self.now += PACHYPILOT_ACC_ACK_TIMEOUT_NS
++    self.assertIsNone(self.update())
++    self.assertIsNotNone(self.controller._action)
++    self.now += 10_000_000
++    self.assertEqual(self.update(targets), "accel")
++    self.assertEqual(self.controller._action.attempts, 2)
++
++  def test_bad_ack_during_pause_latches(self):
++    targets = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    self.assertEqual(self.update(targets), "accel")
++    self.now += 50_000_000
++    CS = make_control_state(self.now, speed_kph=83.)
++    self.assertIsNone(self.update(targets, CC=make_control(enabled=False), CS=CS))
++    self.assertTrue(self.controller._latched)
++    self.now += 100_000_000
++    self.assertIsNone(self.update({"speed_mps": 100 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}))
++
++  def test_revoked_target_never_retries_cached_action(self):
++    targets = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    self.assertEqual(self.update(targets), "accel")
++    self.now += PACHYPILOT_ACC_ACK_TIMEOUT_NS
++    self.assertIsNone(self.update({"speed_mps": None, "gap_bars": None, "is_metric": True}))
++    self.assertIsNotNone(self.controller._action)
++    self.now += PACHYPILOT_ACC_ACK_TIMEOUT_NS
++    self.assertIsNone(self.update())
++    self.assertIsNotNone(self.controller._action)
++
++  def test_missing_target_never_retries_cached_action(self):
++    targets = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    self.assertEqual(self.update(targets), "accel")
++    self.now += PACHYPILOT_ACC_ACK_TIMEOUT_NS
++    self.assertIsNone(self.update())
++    self.now += PACHYPILOT_ACC_ACK_TIMEOUT_NS
++    self.assertIsNone(self.update())
++
++  def test_wrong_or_multi_step_ack_latches_despite_target_changes(self):
++    targets = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    self.assertEqual(self.update(targets), "accel")
++    self.now += 50_000_000
++    CS = make_control_state(self.now, speed_kph=83.)
++    self.assertIsNone(self.update(targets, CS=CS))
++    for target in (91., 89., 100.):
++      self.now += 100_000_000
++      changed = {"speed_mps": target * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++      CS = make_control_state(self.now, speed_kph=83.)
++      self.assertIsNone(self.update(changed, CS=CS))
++
++  def test_manual_intervention_releases_latch(self):
++    targets = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    for manual_input in ("manual_speed", "manual_gap", "manual_engage"):
++      with self.subTest(manual_input=manual_input):
++        self.controller = PachypilotAccController(self.CP)
++        self.now = 1_000_000_000
++        self.assertEqual(self.update(targets), "accel")
++        self.now += 50_000_000
++        self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83.)))
++        self.now += 100_000_000
++        self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83., **{manual_input: True})))
++        self.now += 100_000_000
++        self.assertEqual(self.update(targets, CS=make_control_state(self.now, speed_kph=83.)), "accel")
++
++  def test_cancel_and_main_never_release_latch(self):
++    targets = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    for manual_input in ("manual_cancel", "manual_main"):
++      with self.subTest(manual_input=manual_input):
++        self.controller = PachypilotAccController(self.CP)
++        self.now = 1_000_000_000
++        self.assertEqual(self.update(targets), "accel")
++        self.now += 50_000_000
++        self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83.)))
++        self.now += 100_000_000
++        self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83., **{manual_input: True})))
++        self.now += 100_000_000
++        self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83.)))
++
++  def test_main_blocks_retry_and_preserves_unresolved_action(self):
++    targets = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    self.assertEqual(self.update(targets), "accel")
++    self.now += 50_000_000
++    self.assertIsNone(self.update(targets, CS=make_control_state(self.now, manual_main=True)))
++    self.assertIsNotNone(self.controller._action)
++    self.now += PACHYPILOT_ACC_ACK_TIMEOUT_NS
++    self.assertIsNone(self.update())
++    self.assertIsNotNone(self.controller._action)
++
++  def test_stale_manual_input_does_not_release_latch(self):
++    targets = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    self.assertEqual(self.update(targets), "accel")
++    self.now += 50_000_000
++    self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83.)))
++    stale_manual = make_control_state(self.now, speed_kph=83., manual_speed=True)
++    stale_manual.pachypilot_acc_readback = lambda: make_readback(
++      self.now - PACHYPILOT_ACC_READBACK_MAX_AGE_NS - 1, speed_kph=83., manual_speed=True)
++    self.assertIsNone(self.update(targets, CS=stale_manual))
++    self.now += 100_000_000
++    self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83.)))
++
++  def test_stale_acc_loss_does_not_advance_reengagement_or_release_latch(self):
++    targets = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    self.assertEqual(self.update(targets), "accel")
++    self.now += 50_000_000
++    self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83.)))
++
++    stale_loss = make_control_state(self.now, speed_kph=83., engaged=False)
++    stale_loss.pachypilot_acc_readback = lambda: make_readback(
++      self.now - PACHYPILOT_ACC_READBACK_MAX_AGE_NS - 1, speed_kph=83.)
++    self.assertIsNone(self.update(targets, CS=stale_loss))
++    self.now += 100_000_000
++    self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83., engaged=True)))
++    self.now += 100_000_000
++    self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83., engaged=False)))
++    self.now += 100_000_000
++    self.assertEqual(self.update(targets, CS=make_control_state(self.now, speed_kph=83., engaged=True)), "accel")
++
++  def test_actual_acc_loss_and_reengagement_releases_latch(self):
++    targets = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    self.assertEqual(self.update(targets), "accel")
++    self.now += 50_000_000
++    self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83.)))
++    self.now += 100_000_000
++    self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83., engaged=False)))
++    self.now += 100_000_000
++    self.assertEqual(self.update(targets, CS=make_control_state(self.now, speed_kph=83.)), "accel")
++
++  def test_retry_exhaustion_latches(self):
++    targets = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    self.assertEqual(self.update(targets), "accel")
++    for _ in range(2):
++      self.now += PACHYPILOT_ACC_ACK_TIMEOUT_NS
++      self.assertEqual(self.update(targets), "accel")
++    self.now += PACHYPILOT_ACC_ACK_TIMEOUT_NS
++    self.assertIsNone(self.update(targets))
++    self.now += 100_000_000
++    self.assertIsNone(self.update({"speed_mps": 100 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}))
++
++  def test_target_churn_neither_retries_nor_resets_retry_budget(self):
++    original = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    changed = {"speed_mps": 91 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    self.assertEqual(self.update(original), "accel")
++    for targets, expected_result, expected_attempts in ((changed, None, 1), (original, "accel", 2),
++                                                        (changed, None, 2), (original, "accel", 3)):
++      self.now += PACHYPILOT_ACC_ACK_TIMEOUT_NS
++      self.assertEqual(self.update(targets), expected_result)
++      self.assertEqual(self.controller._action.attempts, expected_attempts)
++    self.now += PACHYPILOT_ACC_ACK_TIMEOUT_NS
++    self.assertIsNone(self.update(changed))
++    self.assertTrue(self.controller._latched)
++    self.assertIsNone(self.controller._action)
++
++  def test_throttle_preserves_pending_action_and_latch(self):
++    targets = {"speed_mps": 90 * CV.KPH_TO_MS, "gap_bars": None, "is_metric": True}
++    self.assertEqual(self.update(targets), "accel")
++    self.now += PACHYPILOT_ACC_ACK_TIMEOUT_NS
++    self.assertIsNone(self.update(targets, button_ready=False))
++    self.now += 1_000_000
++    self.assertEqual(self.update(targets), "accel")
++    self.now += 50_000_000
++    self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83.)))
++    self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83.), button_ready=False))
++    self.assertIsNone(self.update(targets, CS=make_control_state(self.now, speed_kph=83.)))
++
++  def test_all_control_stock_and_driver_gates(self):
++    cases = (
++      ({"enabled": False}, {}), ({"cancel": True}, {}), ({"resume": True}, {}),
++      ({}, {"engaged": False}), ({}, {"available": False}), ({}, {"non_adaptive": True}), ({}, {"faulted": True}),
++      ({}, {"gas": True}), ({}, {"brake": True}), ({}, {"manual_speed": True}), ({}, {"manual_gap": True}),
++      ({}, {"manual_cancel": True}), ({}, {"manual_engage": True}), ({}, {"manual_main": True}),
++    )
++    for control, state in cases:
++      with self.subTest(control=control, state=state):
++        controller = PachypilotAccController(self.CP)
++        controller.set_targets(speed_mps=90 * CV.KPH_TO_MS, gap_bars=0, is_metric=True)
++        self.assertIsNone(controller.update(make_control(**control), make_control_state(self.now, **state), self.now))
++
++  def test_stale_readback_and_non_pacifica_never_operate(self):
++    self.controller.set_targets(speed_mps=90 * CV.KPH_TO_MS, gap_bars=None, is_metric=True)
++    CS = make_control_state(self.now - PACHYPILOT_ACC_READBACK_MAX_AGE_NS - 1)
++    self.assertIsNone(self.controller.update(make_control(), CS, self.now))
++    for CP in (make_cp(enabled=False), make_cp(car=CAR.RAM_1500_5TH_GEN)):
++      controller = PachypilotAccController(CP)
++      controller.set_targets(speed_mps=90 * CV.KPH_TO_MS, gap_bars=None, is_metric=True)
++      self.assertIsNone(controller.update(make_control(), make_control_state(self.now), self.now))
++
++  def test_invalid_targets_revoke_permission(self):
++    for targets in ({"speed_mps": float("nan"), "gap_bars": None, "is_metric": True},
++                    {"speed_mps": 20., "gap_bars": 4, "is_metric": True},
++                    {"speed_mps": 20., "gap_bars": None, "is_metric": 1}):
++      with self.subTest(targets=targets):
++        self.controller.set_targets(**targets)
++        self.assertIsNone(self.controller.update(make_control(), make_control_state(self.now), self.now))
++
++
++class TestPachypilotAccIntegration(unittest.TestCase):
++  def test_controller_lazy_current_safety_param(self):
++    CP = make_cp(enabled=False)
++    controller = CarController({Bus.pt: DBC[CP.carFingerprint][Bus.pt]}, CP)
++    controller.set_pachypilot_cruise_targets(speed_mps=25., gap_bars=2, is_metric=True)
++    self.assertIsNone(controller._pachypilot_acc)
++    CP.safetyConfigs[0].safetyParam |= ChryslerSafetyFlags.PACHYPILOT_ACC.value
++    controller.set_pachypilot_cruise_targets(speed_mps=25., gap_bars=2, is_metric=True)
++    self.assertIsNotNone(controller._pachypilot_acc)
++    CP.safetyConfigs[0].safetyParam &= ~ChryslerSafetyFlags.PACHYPILOT_ACC.value
++    controller.set_pachypilot_cruise_targets(speed_mps=25., gap_bars=2, is_metric=True)
++    self.assertIsNone(controller._pachypilot_acc)
++
++
++if __name__ == "__main__":
++  unittest.main()
+diff --git a/opendbc/safety/tests/test_chrysler_acc_speed_gap.py b/opendbc/safety/tests/test_chrysler_acc_speed_gap.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..758d3d6f9375e3070ee7895d22f8f6ae891c7259
+--- /dev/null
++++ b/opendbc/safety/tests/test_chrysler_acc_speed_gap.py
+@@ -0,0 +1,384 @@
++#!/usr/bin/env python3
++import itertools
++import unittest
++
++from opendbc.car.chrysler.values import ChryslerSafetyFlags
++from opendbc.car.structs import CarParams
++import opendbc.safety.tests.common as common
++from opendbc.safety.tests.libsafety import libsafety_py
++from opendbc.safety.tests.test_chrysler import TestChryslerSafety
++
++
++class TestChryslerAccSpeedGapSafety(TestChryslerSafety):
++  """Opt-in factory-ACC set-speed/gap buttons; factory ACC retains brake/throttle."""
++
++  SAFETY_PARAM = 0x4
++  ACTIONS = ("ACC_Distance_Dec", "ACC_Accel", "ACC_Decel", "ACC_Distance_Inc")
++  # Same safety mode and TX whitelist as TestChryslerSafety, not a foreign mode for the generic cross-mode scan.
++  TX_MSGS = None
++
++  def setUp(self):
++    super().setUp()
++    self.now = 1_000_000
++    self.safety.set_timer(self.now)
++
++  def test_tx_hook_on_wrong_safety_mode(self):
++    # This variant intentionally shares the base mode's TX whitelist; hide that duplicate only during the scan.
++    stock_tx_msgs = TestChryslerSafety.TX_MSGS
++    TestChryslerSafety.TX_MSGS = None
++    try:
++      super().test_tx_hook_on_wrong_safety_mode()
++    finally:
++      TestChryslerSafety.TX_MSGS = stock_tx_msgs
++
++  def test_tx_msg_in_scanned_range(self):
++    for msg in TestChryslerSafety.TX_MSGS:
++      self.assertIn(msg[0], self.SCANNED_ADDRS)
++
++  def test_spam_can_buses(self):
++    tx_msgs = {(addr, bus) for addr, bus in TestChryslerSafety.TX_MSGS}
++    for bus in range(4):
++      for addr in self.SCANNED_ADDRS:
++        if (addr, bus) not in tx_msgs:
++          self.assertFalse(self._tx(common.make_msg(bus, addr, 8)), f"allowed TX {addr=} {bus=}")
++
++  def _button_msg(self, cancel=False, resume=False, counter=None, **buttons):
++    values = {"ACC_Cancel": cancel, "ACC_Resume": resume, **buttons}
++    if counter is not None:
++      values["COUNTER"] = counter
++    return self.packer.make_can_msg_safety("CRUISE_BUTTONS", 0, values)
++
++  def _adjustment_msg(self, action="ACC_Accel", counter=1):
++    return self._button_msg(counter=counter, **{action: True})
++
++  def _set_time(self, now):
++    self.now = now
++    self.safety.set_timer(now)
++
++  def _advance_active(self, duration):
++    # Maintain the 50 Hz ACC source through intentional waits (never leave a >100 ms gap).
++    while duration > 0:
++      step = min(duration, 100_000)
++      self._set_time(self.now + step)
++      self._rx(self._pcm_status_msg(True))
++      duration -= step
++
++  def _advance_inactive(self, duration):
++    while duration > 0:
++      step = min(duration, 100_000)
++      self._set_time(self.now + step)
++      self._rx(self._pcm_status_msg(False))
++      duration -= step
++
++  def _prime(self, *, acc_active=True, physical_counter=0):
++    self._rx(self._pcm_status_msg(acc_active))
++    if acc_active:
++      self._advance_active(250_000)
++    self._rx(self._user_brake_msg(False))
++    self._rx(self._user_gas_msg(0))
++    self._rx(self._button_msg(counter=physical_counter))
++    self.safety.set_controls_allowed(True)
++
++  def test_only_single_speed_gap_actions_allowed(self):
++    for action in self.ACTIONS:
++      with self.subTest(action=action):
++        self._reset_safety_hooks()
++        self._prime()
++        self.assertTrue(self._tx(self._adjustment_msg(action)))
++
++  def test_default_and_ram_remain_stock(self):
++    for param in (0, ChryslerSafetyFlags.RAM_DT | self.SAFETY_PARAM, ChryslerSafetyFlags.RAM_HD | self.SAFETY_PARAM):
++      with self.subTest(param=param):
++        self.safety.set_safety_hooks(self.SAFETY_MODEL, param)
++        self.safety.set_controls_allowed(True)
++        for action in self.ACTIONS:
++          msg = self._adjustment_msg(action)
++          if param & ChryslerSafetyFlags.RAM_DT:
++            msg = libsafety_py.make_CANPacket(0xB1, 2, bytes(msg[0].data)[:3])
++          elif param & ChryslerSafetyFlags.RAM_HD:
++            msg = libsafety_py.make_CANPacket(0x23A, 2, bytes(msg[0].data)[:3])
++          self.assertFalse(self._tx(msg), (param, action))
++
++  def test_requires_controls_allowed_and_active_acc(self):
++    for controls_allowed, acc_active in itertools.product((False, True), repeat=2):
++      with self.subTest(controls_allowed=controls_allowed, acc_active=acc_active):
++        self._reset_safety_hooks()
++        self._prime(acc_active=acc_active)
++        self.safety.set_controls_allowed(controls_allowed)
++        self.assertEqual(controls_allowed and acc_active, self._tx(self._adjustment_msg()))
++
++  def test_acc_active_must_be_continuously_stable(self):
++    self._rx(self._pcm_status_msg(True))
++    self._rx(self._user_brake_msg(False))
++    self._rx(self._user_gas_msg(0))
++    self._rx(self._button_msg(counter=0))
++    self.assertFalse(self._tx(self._adjustment_msg(counter=1)))
++
++    self._advance_active(249_999)
++    self._rx(self._pcm_status_msg(True))
++    self._rx(self._user_brake_msg(False))
++    self._rx(self._user_gas_msg(0))
++    self._rx(self._button_msg(counter=1))
++    self.assertFalse(self._tx(self._adjustment_msg(counter=2)))
++
++    self._set_time(self.now + 1)
++    self._rx(self._pcm_status_msg(True))
++    self._rx(self._user_brake_msg(False))
++    self._rx(self._user_gas_msg(0))
++    self._rx(self._button_msg(counter=2))
++    self.assertTrue(self._tx(self._adjustment_msg(counter=3)))
++
++  def test_no_acc_activation_or_combined_buttons(self):
++    self._prime()
++    for button in ("ACC_OnOff", "Cruise_OnOff"):
++      self.assertFalse(self._tx(self._button_msg(**{button: True})))
++
++    buttons = ("cancel", "resume", *self.ACTIONS, "ACC_OnOff", "Cruise_OnOff")
++    for pressed in itertools.combinations(buttons, 2):
++      with self.subTest(pressed=pressed):
++        kwargs = {button: True for button in pressed if button in ("cancel", "resume")}
++        kwargs.update({button: True for button in pressed if button not in ("cancel", "resume")})
++        self.assertFalse(self._tx(self._button_msg(**kwargs)))
++    self.assertFalse(self._tx(self._button_msg()))
++
++  def test_cancel_and_resume_keep_stock_priority(self):
++    # Cancel does not depend on controls, fresh ACC state, CRC, counter, or rate limit.
++    cancel = self._button_msg(cancel=True, counter=7)
++    cancel[0].data[2] ^= 1
++    self.assertTrue(self._tx(cancel))
++
++    for controls_allowed in (False, True):
++      self.safety.set_controls_allowed(controls_allowed)
++      self.assertEqual(controls_allowed, self._tx(self._button_msg(resume=True)))
++
++  def test_brake_gas_and_every_physical_button_override(self):
++    for pedal in ("brake", "gas"):
++      with self.subTest(pedal=pedal):
++        self._reset_safety_hooks()
++        self._prime()
++        msg = self._user_brake_msg(True) if pedal == "brake" else self._user_gas_msg(1)
++        self._rx(msg)
++        self.safety.set_controls_allowed(True)
++        if pedal == "brake":
++          # Isolate the pedal guard from the independently tested physical-stop latch.
++          self.safety.safety_a.state.chrysler_acc_stop_latched = False
++          self.safety.safety_b.state.chrysler_acc_stop_latched = False
++        self.assertFalse(self._tx(self._adjustment_msg()))
++
++    physical_buttons = ("ACC_Cancel", "ACC_Resume", *self.ACTIONS, "ACC_OnOff", "Cruise_OnOff")
++    for button in physical_buttons:
++      with self.subTest(button=button):
++        self._reset_safety_hooks()
++        self._prime()
++        self._rx(self._button_msg(counter=1, **{button: True}))
++        self.safety.set_controls_allowed(True)
++        self.assertFalse(self._tx(self._adjustment_msg(counter=2)))
++
++  def test_physical_operator_holdoff_includes_cancel_and_main(self):
++    for button in ("ACC_Cancel", "ACC_OnOff", "Cruise_OnOff", "ACC_Accel", "ACC_Distance_Inc"):
++      for holdoff, expected in ((249_999, False), (250_000, True)):
++        with self.subTest(button=button, holdoff=holdoff):
++          self._reset_safety_hooks()
++          self._set_time(1_000_000)
++          self._prime()
++          self._rx(self._button_msg(counter=1, **{button: True}))
++          self._rx(self._button_msg(counter=2))
++          self._advance_active(holdoff)
++          self._rx(self._pcm_status_msg(True))
++          self._rx(self._user_brake_msg(False))
++          self._rx(self._user_gas_msg(0))
++          self._rx(self._button_msg(counter=3))
++          self.safety.set_controls_allowed(True)
++          if button in ("ACC_Cancel", "ACC_OnOff", "Cruise_OnOff"):
++            expected = False  # physical stop is latched beyond release/holdoff
++          self.assertEqual(expected, self._tx(self._adjustment_msg(counter=4)))
++
++  def test_physical_stop_latches_until_verified_reengagement(self):
++    for stop_button in ("ACC_Cancel", "ACC_OnOff", "Cruise_OnOff"):
++      with self.subTest(stop_button=stop_button):
++        self._reset_safety_hooks()
++        self._set_time(1_000_000)
++        self._prime()
++        self._rx(self._button_msg(counter=1, **{stop_button: True}))
++        self._rx(self._button_msg(counter=2))
++
++        # DAS_3 never drops active. Neither release nor the old active permission can clear the stop.
++        self._advance_active(250_000)
++        self._rx(self._pcm_status_msg(True))
++        self._rx(self._user_brake_msg(False))
++        self._rx(self._user_gas_msg(0))
++        self._rx(self._button_msg(counter=3))
++        self.safety.set_controls_allowed(True)
++        self.assertFalse(self._tx(self._adjustment_msg(counter=4)))
++        self.assertFalse(self._tx(self._button_msg(counter=4, ACC_Resume=True)))
++        self.assertTrue(self._tx(self._button_msg(counter=4, ACC_Cancel=True)))
++
++        # Physical RES alone is insufficient: observe ACC inactive, then a fresh verified active session.
++        self._rx(self._pcm_status_msg(False))
++        self._rx(self._button_msg(counter=4, ACC_Resume=True))
++        self._rx(self._button_msg(counter=5))
++        self._rx(self._pcm_status_msg(True))
++        self._rx(self._user_brake_msg(False))
++        self._rx(self._user_gas_msg(0))
++        self._rx(self._button_msg(counter=6))
++        self.assertFalse(self._tx(self._adjustment_msg(counter=7)))  # continuous-active timer restarted
++
++        self._advance_active(250_000)
++        self._rx(self._pcm_status_msg(True))
++        self._rx(self._user_brake_msg(False))
++        self._rx(self._user_gas_msg(0))
++        self._rx(self._button_msg(counter=7))
++        self.safety.set_controls_allowed(True)
++        self.assertTrue(self._tx(self._button_msg(counter=7, ACC_Resume=True)))
++        self.assertTrue(self._tx(self._adjustment_msg(counter=8)))
++
++  def test_active_sample_gap_latches_stop_and_restarts_session(self):
++    self._prime()
++    self._set_time(self.now + 100_001)
++    self.safety.set_controls_allowed(True)
++    self.assertFalse(self._tx(self._button_msg(counter=1, ACC_Resume=True)))  # TX observes stale session
++
++    self._rx(self._pcm_status_msg(True))
++    self._advance_active(250_000)
++    self._rx(self._pcm_status_msg(True))
++    self._rx(self._user_brake_msg(False))
++    self._rx(self._user_gas_msg(0))
++    self._rx(self._button_msg(counter=1))
++    self.safety.set_controls_allowed(True)
++    self.assertFalse(self._tx(self._adjustment_msg(counter=2)))
++    self.assertFalse(self._tx(self._button_msg(counter=2, ACC_Resume=True)))
++
++    # RES while the old active level persists still cannot clear the latched session stop.
++    self._rx(self._button_msg(counter=2, ACC_Resume=True))
++    self._rx(self._button_msg(counter=3))
++    self._rx(self._pcm_status_msg(True))
++    self.assertFalse(self._tx(self._button_msg(counter=3, ACC_Resume=True)))
++
++    self._rx(self._pcm_status_msg(False))
++    self._rx(self._button_msg(counter=4, ACC_Decel=True))  # physical SET is also verified engagement
++    self._rx(self._button_msg(counter=5))
++    self._rx(self._pcm_status_msg(True))
++    self._advance_active(250_000)
++    self._rx(self._pcm_status_msg(True))
++    self._rx(self._user_brake_msg(False))
++    self._rx(self._user_gas_msg(0))
++    self._rx(self._button_msg(counter=6))
++    self.safety.set_controls_allowed(True)
++    self.assertTrue(self._tx(self._button_msg(counter=6, ACC_Resume=True)))
++    self.assertTrue(self._tx(self._adjustment_msg(counter=7)))
++
++  def test_reengagement_proof_has_freshness_limits(self):
++    for stale in ("driver", "physical", "missing_physical"):
++      with self.subTest(stale=stale):
++        self._reset_safety_hooks()
++        self._set_time(1_000_000)
++        self._prime()
++        self._rx(self._pcm_status_msg(False))
++        self._rx(self._button_msg(counter=1, ACC_Cancel=True))
++        self._rx(self._button_msg(counter=2, ACC_Resume=True))
++        self._rx(self._button_msg(counter=3))
++        if stale == "driver":
++          self._advance_inactive(250_001)
++        elif stale == "physical":
++          self._advance_inactive(100_001)
++        else:
++          # Defensive corruption guard: pending engagement requires a physical sample to exist.
++          self.safety.safety_a.state.chrysler_acc_physical_buttons_seen = False
++          self.safety.safety_b.state.chrysler_acc_physical_buttons_seen = False
++        self._rx(self._pcm_status_msg(True))
++        self.safety.set_controls_allowed(True)
++        self.assertFalse(self._tx(self._button_msg(counter=4, ACC_Resume=True)))
++        self.assertFalse(self._tx(self._adjustment_msg(counter=4)))
++
++  def test_stale_session_guard_before_first_das_sample(self):
++    self.safety.set_controls_allowed(True)
++    self.assertFalse(self.safety.safety_a.state.chrysler_acc_active_seen)
++    self.assertTrue(self._tx(self._button_msg(counter=1, resume=True)))
++
++  def test_inconsistent_active_seen_state_starts_new_session(self):
++    self._prime()
++    self.safety.safety_a.state.chrysler_acc_active_seen = False
++    self.safety.safety_b.state.chrysler_acc_active_seen = False
++    self._rx(self._pcm_status_msg(True))
++    self.assertTrue(self.safety.safety_a.state.chrysler_acc_active_seen)
++    self.assertFalse(self.safety.safety_a.state.chrysler_acc_stop_latched)
++
++  def test_all_prerequisites_have_bounded_age(self):
++    # Exactly 100 ms old is accepted.
++    self._prime()
++    self._set_time(self.now + 100_000)
++    self.assertTrue(self._tx(self._adjustment_msg()))
++
++    # Refresh every input except the one under test; that input alone must fail closed.
++    for stale in ("acc", "brake", "gas", "buttons"):
++      with self.subTest(stale=stale):
++        self._reset_safety_hooks()
++        self._set_time(1_000_000)
++        self._prime()
++        for copy in (self.safety.safety_a, self.safety.safety_b):
++          if stale == "acc":
++            copy.state.chrysler_acc_active = False
++          elif stale == "brake":
++            copy.state.chrysler_acc_brake_ts = self.now - 100_001
++          elif stale == "gas":
++            copy.state.chrysler_acc_gas_ts = self.now - 100_001
++          else:
++            copy.state.chrysler_acc_physical_buttons_ts = self.now - 100_001
++        self.safety.set_controls_allowed(True)
++        self.assertFalse(self._tx(self._adjustment_msg(counter=2)))
++
++  def test_tx_checksum_counter_and_rollover(self):
++    for counter in (0, 2, 15):
++      with self.subTest(counter=counter):
++        self._reset_safety_hooks()
++        self._prime()
++        self.assertFalse(self._tx(self._adjustment_msg(counter=counter)))
++
++    self._reset_safety_hooks()
++    self._prime()
++    bad_checksum = self._adjustment_msg()
++    bad_checksum[0].data[2] ^= 1
++    self.assertFalse(self._tx(bad_checksum))
++
++    self._reset_safety_hooks()
++    self._prime(physical_counter=15)
++    self.assertTrue(self._tx(self._adjustment_msg(counter=0)))
++
++  def test_rate_limit_and_one_adjustment_per_physical_sample(self):
++    self._prime()
++    self.assertTrue(self._tx(self._adjustment_msg(counter=1)))
++    self.assertFalse(self._tx(self._adjustment_msg(counter=1)))
++
++    # A fresh physical sample does not bypass the 50 ms interval.
++    self._set_time(self.now + 20_000)
++    self._rx(self._button_msg(counter=1))
++    self.assertFalse(self._tx(self._adjustment_msg(counter=2)))
++
++    self._set_time(self.now + 30_000)
++    self._rx(self._button_msg(counter=2))
++    self.assertTrue(self._tx(self._adjustment_msg(counter=3)))
++
++  def test_loopback_cannot_supply_physical_prerequisite(self):
++    self._rx(self._pcm_status_msg(True))
++    self._advance_active(250_000)
++    self._rx(self._pcm_status_msg(True))
++    self._rx(self._user_brake_msg(False))
++    self._rx(self._user_gas_msg(0))
++    for flag in ("returned", "rejected"):
++      msg = self._button_msg(counter=0)
++      setattr(msg[0], flag, 1)
++      self._rx(msg)
++    self.safety.set_controls_allowed(True)
++    self.assertFalse(self._tx(self._adjustment_msg()))
++
++  def test_heartbeat_still_revokes_adjustments(self):
++    self._prime()
++    self.safety.safety_heartbeat(False)
++    for _ in range(3):
++      self.safety.safety_heartbeat_check()
++    self.assertFalse(self.safety.get_controls_allowed())
++    self.assertFalse(self._tx(self._adjustment_msg()))
++
++
++if __name__ == "__main__":
++  unittest.main()
+diff --git a/opendbc/safety/tests/test_chrysler_pachypilot_lateral.py b/opendbc/safety/tests/test_chrysler_pachypilot_lateral.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b2f56ba4b884504db8c52946d05a0de35bc629e
+--- /dev/null
++++ b/opendbc/safety/tests/test_chrysler_pachypilot_lateral.py
+@@ -0,0 +1,471 @@
++#!/usr/bin/env python3
++import unittest
++
++from opendbc.car.structs import CarParams
++import opendbc.safety.tests.common as common
++
++
++class TestChryslerPachypilotLateralSafety(common.SafetyTestBase):
++  DBC = "chrysler_pacifica_2017_hybrid_generated"
++  SAFETY_MODEL = CarParams.SafetyModel.chrysler
++  SAFETY_PARAM = 0x8
++
++  def setUp(self):
++    super().setUp()
++    self.now = 1_000_000
++    self.safety.set_timer(self.now)
++    self.physical_counter = 0
++
++  def _set_time(self, now):
++    self.now = now
++    self.safety.set_timer(now)
++
++  def _pcm_msg(self, available=False, active=False, faulted=0):
++    values = {"ACC_AVAILABLE": available, "ACC_ACTIVE": active, "ACC_FAULTED": faulted}
++    return self.packer.make_can_msg_safety("DAS_3", 0, values)
++
++  def _button_msg(self, cancel=False, resume=False, counter=None, **buttons):
++    values = {"ACC_Cancel": cancel, "ACC_Resume": resume, **buttons}
++    if counter is not None:
++      values["COUNTER"] = counter
++    return self.packer.make_can_msg_safety("CRUISE_BUTTONS", 0, values)
++
++  def _physical(self, **buttons):
++    msg = self._button_msg(counter=self.physical_counter, **buttons)
++    self.physical_counter = (self.physical_counter + 1) % 16
++    return self._rx(msg)
++
++  def _speed_msg(self, speed_mps=17.543916):
++    values = {"SPEED_LEFT": speed_mps, "SPEED_RIGHT": speed_mps}
++    return self.packer.make_can_msg_safety("SPEED_1", 0, values)
++
++  def _eps_msg(self, torque=0):
++    values = {"EPS_TORQUE_MOTOR": torque}
++    return self.packer.make_can_msg_safety("EPS_2", 0, values)
++
++  def _brake_msg(self, brake=False):
++    values = {"Brake_Pedal_State": 1 if brake else 0}
++    return self.packer.make_can_msg_safety("ESP_1", 0, values)
++
++  def _gas_msg(self, gas=0):
++    values = {"Accelerator_Position": gas}
++    return self.packer.make_can_msg_safety("ECM_5", 0, values)
++
++  def _torque_msg(self, torque=1, steer_req=1):
++    values = {"STEERING_TORQUE": torque, "LKAS_CONTROL_BIT": steer_req}
++    return self.packer.make_can_msg_safety("LKAS_COMMAND", 0, values)
++
++  def _demand(self, demand=True):
++    self.safety.safety_pachypilot_lateral_heartbeat(demand)
++
++  def _allowed(self):
++    return self.safety.safety_pachypilot_lateral_allowed()
++
++  def _refresh_motion_and_pedal(self, speed_mps=17.543916, refresh_brake=True):
++    for _ in range(6):
++      self._rx(self._speed_msg(speed_mps))
++      self._rx(self._eps_msg())
++    if refresh_brake:
++      self._rx(self._brake_msg(False))
++    self._rx(self._gas_msg())
++
++  def _prime(self, *, demand=True, speed_mps=17.543916, speed=True, eps=True):
++    self._demand(demand)
++    self._rx(self._pcm_msg(available=False))
++    if speed or eps:
++      for _ in range(6):
++        if speed:
++          self._rx(self._speed_msg(speed_mps))
++        if eps:
++          self._rx(self._eps_msg())
++    self._rx(self._brake_msg(False))
++    self._rx(self._gas_msg())
++    self._physical()  # establish an unpressed baseline; first Main sample is not an edge
++    self._physical(ACC_OnOff=True)
++    self._physical()
++    self._rx(self._pcm_msg(available=True))
++
++  def _restart_sequence(self):
++    self._rx(self._pcm_msg(available=False))
++    self._physical(ACC_OnOff=True)
++    self._physical()
++    self._rx(self._pcm_msg(available=True))
++
++  def test_physical_sequence_and_preauthorization_are_required(self):
++    self.assertFalse(self._allowed())
++    self._prime()
++    self.assertTrue(self._allowed())
++    self.assertFalse(self.safety.get_controls_allowed())  # observer sequence never assigns stock controls
++    self.assertTrue(self._tx(self._torque_msg()))
++
++  def test_demand_alone_and_late_demand_cannot_arm(self):
++    self._demand(True)
++    self.assertFalse(self._allowed())
++
++    self._prime(demand=False)
++    self.assertFalse(self._allowed())
++    self._demand(True)
++    self._rx(self._pcm_msg(available=False))
++    self._rx(self._pcm_msg(available=True))
++    self.assertFalse(self._allowed())
++    self.assertFalse(self._tx(self._torque_msg()))
++
++  def test_first_main_sample_and_loopback_are_not_rising_edges(self):
++    for loopback_flag in (None, "returned", "rejected"):
++      with self.subTest(loopback_flag=loopback_flag):
++        self._reset_safety_hooks()
++        self._set_time(1_000_000)
++        self.physical_counter = 0
++        self._demand(True)
++        self._rx(self._pcm_msg(available=False))
++        self._refresh_motion_and_pedal()
++        if loopback_flag is None:
++          self._physical(ACC_OnOff=True)  # no prior physical sample
++        else:
++          msg = self._button_msg(counter=0, ACC_OnOff=True)
++          setattr(msg[0], loopback_flag, 1)
++          self._rx(msg)
++        self._rx(self._pcm_msg(available=True))
++        self.assertFalse(self._allowed())
++
++  def test_acc_active_and_standby_use_only_independent_permission(self):
++    self._prime()
++    self.assertTrue(self._allowed())
++    self._rx(self._pcm_msg(available=True, active=True))
++    self.assertTrue(self.safety.get_controls_allowed())
++    self.assertTrue(self._tx(self._torque_msg()))
++
++    self._demand(False)
++    self.assertFalse(self._allowed())
++    self.safety.set_controls_allowed(True)  # stock state is deliberately not a fallback
++    self.assertFalse(self._tx(self._torque_msg()))
++    self.assertTrue(self._tx(self._torque_msg(torque=0, steer_req=0)))
++    self._demand(True)
++    self.assertFalse(self._allowed())
++
++  def test_brake_cancel_main_off_and_fault_revoke_before_tx(self):
++    for event in ("brake", "cancel", "main_button_off", "cruise_main_off", "available_off", "fault"):
++      with self.subTest(event=event):
++        self._reset_safety_hooks()
++        self._set_time(1_000_000)
++        self.physical_counter = 0
++        self._prime()
++        self.assertTrue(self._allowed())
++        if event == "brake":
++          self._rx(self._brake_msg(True))
++        elif event == "cancel":
++          self._physical(ACC_Cancel=True)
++        elif event == "main_button_off":
++          self._physical(ACC_OnOff=True)
++        elif event == "cruise_main_off":
++          self._physical(Cruise_OnOff=True)
++        elif event == "available_off":
++          self._rx(self._pcm_msg(available=False))
++        else:
++          self._rx(self._pcm_msg(available=True, faulted=1))
++        self.assertFalse(self._allowed())
++        self.safety.set_controls_allowed(True)
++        self.assertFalse(self._tx(self._torque_msg()))
++
++  def test_set_resume_and_ready_transitions_do_not_rearm(self):
++    self._prime()
++    self._physical(ACC_Cancel=True)
++    self.assertFalse(self._allowed())
++    self._physical()
++    for button in ("ACC_Resume", "ACC_Decel"):
++      self._physical(**{button: True})
++      self._physical()
++      self._rx(self._pcm_msg(available=False))
++      self._rx(self._pcm_msg(available=True))
++      self.safety.set_controls_allowed(True)
++      self.assertFalse(self._allowed())
++      self.assertFalse(self._tx(self._torque_msg()))
++
++    # Only a new physical Main rising plus factory OFF->ready sequence can rearm.
++    self._demand(True)
++    self._rx(self._pcm_msg(available=False))
++    self._refresh_motion_and_pedal()
++    self._restart_sequence()
++    self.assertTrue(self._allowed())
++
++  def test_host_lease_expiry_revokes_and_new_demand_does_not_rearm(self):
++    self._prime()
++    self._set_time(self.now + 250_000)
++    self._rx(self._pcm_msg(available=True))
++    self._refresh_motion_and_pedal()
++    self._physical()
++    self.assertTrue(self._allowed())
++
++    self._set_time(self.now + 1)
++    self._rx(self._pcm_msg(available=True))
++    self._refresh_motion_and_pedal()
++    self._physical()
++    self.assertFalse(self._allowed())
++    self._demand(True)
++    self.assertFalse(self._allowed())
++
++  def test_every_required_input_has_bounded_age(self):
++    for stale in ("available", "brake", "buttons", "speed", "eps"):
++      with self.subTest(stale=stale):
++        self._reset_safety_hooks()
++        self._set_time(1_000_000)
++        self.physical_counter = 0
++        self._prime()
++        self._set_time(self.now + 100_001)
++        self._demand(True)
++        if stale != "available":
++          self._rx(self._pcm_msg(available=True))
++        if stale != "brake":
++          self._rx(self._brake_msg(False))
++        self._rx(self._gas_msg())
++        if stale != "buttons":
++          self._physical()
++        if stale not in ("speed", "eps"):
++          self._refresh_motion_and_pedal(refresh_brake=stale != "brake")
++        elif stale == "speed":
++          for _ in range(6):
++            self._rx(self._eps_msg())
++        else:
++          for _ in range(6):
++            self._rx(self._speed_msg())
++        self.assertFalse(self._allowed())
++        self.safety.set_controls_allowed(True)
++        self.assertFalse(self._tx(self._torque_msg()))
++
++  def test_speed_floor_uses_measured_dbc_units(self):
++    # Raw counts 53, 246 and 247 convert to these m/s values using the DBC's 0.071028 m/s factor.
++    for speed_mps, expected in ((3.764484, False), (17.472888, False), (17.543916, True)):
++      with self.subTest(speed_mps=speed_mps):
++        self._reset_safety_hooks()
++        self._set_time(1_000_000)
++        self.physical_counter = 0
++        self._prime(speed_mps=speed_mps)
++        # Low but fresh speed does not revoke MAIN readiness; it only denies torque authorization.
++        self.assertTrue(self.safety.safety_a.state.chrysler_lateral_ready)
++        self.assertEqual(expected, self._allowed())
++        self.safety.set_controls_allowed(True)
++        self.assertEqual(expected, self._tx(self._torque_msg()))
++
++    self._reset_safety_hooks()
++    self._set_time(1_000_000)
++    self.physical_counter = 0
++    self._prime(speed_mps=17.543916)
++    for _ in range(6):
++      self._rx(self._speed_msg(17.472888))
++    self.assertFalse(self._allowed())
++    self.safety.set_controls_allowed(True)
++    self.assertFalse(self._tx(self._torque_msg()))
++
++  def test_missing_speed_or_eps_measurement_fails_closed(self):
++    for missing in ("speed", "eps"):
++      with self.subTest(missing=missing):
++        self._reset_safety_hooks()
++        self._set_time(1_000_000)
++        self.physical_counter = 0
++        self._prime(speed=missing != "speed", eps=missing != "eps")
++        self.assertFalse(self._allowed())
++        self.assertFalse(self._tx(self._torque_msg()))
++
++  def test_stock_torque_limits_and_request_bit_are_retained(self):
++    for torque in (3, 4):
++      with self.subTest(torque=torque):
++        self._reset_safety_hooks()
++        self._set_time(1_000_000)
++        self.physical_counter = 0
++        self._prime()
++        self.safety.set_desired_torque_last(0)
++        self.safety.set_rt_torque_last(0)
++        self.safety.set_torque_meas(0, 0)
++        self.assertEqual(torque <= 3, self._tx(self._torque_msg(torque=torque)))
++
++    self._reset_safety_hooks()
++    self._set_time(1_000_000)
++    self.physical_counter = 0
++    self._prime()
++    self.safety.set_desired_torque_last(261)
++    self.safety.set_rt_torque_last(261)
++    self.safety.set_torque_meas(261, 261)
++    self.assertTrue(self._tx(self._torque_msg(torque=261)))
++    self.assertFalse(self._tx(self._torque_msg(torque=262)))
++    self.assertFalse(self._tx(self._torque_msg(torque=1, steer_req=0)))
++
++  def test_generic_rx_invalid_quarantine_and_physical_rearm(self):
++    self._prime()
++    bad = self._pcm_msg(available=True)
++    bad[0].data[7] ^= 1
++    self.assertFalse(self._rx(bad))
++    self.assertFalse(self.safety.safety_a.state.chrysler_lateral_ready)
++    self.assertFalse(self.safety.safety_b.state.chrysler_lateral_ready)
++    self.assertFalse(self._allowed())
++    self.safety.set_controls_allowed(True)
++    self.assertFalse(self._tx(self._torque_msg()))
++
++    # After 250 ms all required fresh frames have necessarily passed generic validation again.
++    self._set_time(self.now + 250_000)
++    self._demand(True)
++    self._rx(self._pcm_msg(available=True))
++    self._refresh_motion_and_pedal()
++    self._physical()
++    self.assertFalse(self._allowed())  # quarantine expires, but ready-level rearm remains forbidden
++    self._set_time(self.now + 1)
++    self._demand(True)
++    self._restart_sequence()
++    self.assertTrue(self._allowed())
++
++  def test_generic_invalid_state_is_not_latched_in_stock_mode(self):
++    self.safety.set_safety_hooks(self.SAFETY_MODEL, 0)
++    bad = self._pcm_msg(available=False)
++    bad[0].data[7] ^= 1
++    self.assertFalse(self._rx(bad))
++    self.assertFalse(self.safety.safety_a.state.chrysler_lateral_rx_invalid_seen)
++    self.assertFalse(self._allowed())
++
++  def test_stock_cruise_button_rules_unchanged_without_cruise_flag(self):
++    for controls_allowed in (False, True):
++      self.safety.set_controls_allowed(controls_allowed)
++      self.assertTrue(self._tx(self._button_msg(cancel=True)))
++      self.assertEqual(controls_allowed, self._tx(self._button_msg(resume=True)))
++      self.assertFalse(self._tx(self._button_msg(ACC_Decel=True)))
++      self.assertFalse(self._tx(self._button_msg(ACC_Accel=True)))
++      self.assertFalse(self._tx(self._button_msg(cancel=True, resume=True)))
++
++  def test_permission_redundant_disagreement_fails_closed(self):
++    self._prime()
++    self.safety.safety_b.state.chrysler_lateral_ready = False
++    self.assertFalse(self._allowed())
++    self.assertFalse(self.safety.safety_a.state.chrysler_lateral_ready)
++    self.assertFalse(self.safety.safety_b.state.chrysler_lateral_ready)
++    self.assertTrue(self.safety.safety_redundancy_fault)
++    self.safety.safety_redundancy_fault = False
++
++  def test_tx_redundant_disagreement_blocks_nonzero_torque(self):
++    self._prime()
++    self.safety.safety_b.state.chrysler_lateral_ready = False
++    self.assertFalse(self._tx(self._torque_msg()))
++    self.assertFalse(self.safety.safety_a.state.chrysler_lateral_ready)
++    self.assertFalse(self.safety.safety_b.state.chrysler_lateral_ready)
++    self.assertTrue(self.safety.safety_redundancy_fault)
++    self.safety.safety_redundancy_fault = False
++
++  def test_mode_guard_rejects_wrong_mode_and_platform(self):
++    for mode, platform, flag in ((CarParams.SafetyModel.noOutput, 0, True),
++                                 (self.SAFETY_MODEL, 1, True),
++                                 (self.SAFETY_MODEL, 0, False)):
++      with self.subTest(mode=mode, platform=platform, flag=flag):
++        for copy in (self.safety.safety_a, self.safety.safety_b):
++          copy.setup.current_safety_mode = mode
++          copy.setup.chrysler_platform = platform
++          copy.setup.chrysler_pachypilot_lateral = flag
++        self._demand(True)
++        self.assertFalse(self._allowed())
++
++  def test_common_validity_guards_revoke_ready(self):
++    for guard in ("rx_checks", "relay", "cancel"):
++      with self.subTest(guard=guard):
++        self._reset_safety_hooks()
++        self._set_time(1_000_000)
++        self.physical_counter = 0
++        self._prime()
++        if guard == "rx_checks":
++          self.safety.safety_a.state.safety_rx_checks_invalid = True
++          self.safety.safety_b.state.safety_rx_checks_invalid = True
++        elif guard == "relay":
++          self.safety.set_relay_malfunction(True)
++        else:
++          self._physical(ACC_Cancel=True)
++        self.assertFalse(self._allowed())
++        self.assertFalse(self.safety.safety_a.state.chrysler_lateral_ready)
++
++  def test_available_drop_with_valid_common_inputs_still_revokes(self):
++    self._prime()
++    self._rx(self._pcm_msg(available=False))
++    # Model a corrupted ready latch independently of the normal DAS_3 revoke.
++    self.safety.safety_a.state.chrysler_lateral_ready = True
++    self.safety.safety_b.state.chrysler_lateral_ready = True
++    self.assertFalse(self._allowed())
++    self.assertFalse(self.safety.safety_a.state.chrysler_lateral_ready)
++
++  def test_main_requires_previous_das_sample_and_held_main_is_not_an_edge(self):
++    for with_das_sample in (False, True):
++      with self.subTest(with_das_sample=with_das_sample):
++        self._reset_safety_hooks()
++        self._set_time(1_000_000)
++        self.physical_counter = 0
++        self._demand(True)
++        if with_das_sample:
++          self._rx(self._pcm_msg(available=False))
++        self._refresh_motion_and_pedal()
++        self._physical()
++        self._physical(ACC_OnOff=True)
++        self._physical(ACC_OnOff=True)  # held Main: no second rising edge
++        self._physical()
++        self._rx(self._pcm_msg(available=True))
++        self.assertEqual(with_das_sample, self._allowed())
++
++  def test_pending_consent_requires_fresh_main_and_valid_inputs(self):
++    for timeout in (False, True):
++      with self.subTest(timeout=timeout):
++        self._reset_safety_hooks()
++        self._set_time(1_000_000)
++        self.physical_counter = 0
++        self._demand(True)
++        self._rx(self._pcm_msg(available=False))
++        self._refresh_motion_and_pedal()
++        self._physical()
++        self._physical(ACC_OnOff=True)
++        self._physical()
++        if timeout:
++          # Keep the host lease alive without supplying any more vehicle samples.
++          self._set_time(self.now + 250_000)
++          self._demand(True)
++          self._set_time(self.now + 250_000)
++          self._demand(True)
++          self._set_time(self.now + 1)
++          self._physical()  # expires pending consent before the factory ready edge
++        else:
++          # Main is still fresh, but all vehicle inputs are stale at the ready edge.
++          self._set_time(self.now + 100_001)
++        self._rx(self._pcm_msg(available=True))
++        self.assertFalse(self._allowed())
++
++  def test_expired_pending_consent_rejects_ready_edge(self):
++    self._demand(True)
++    self._rx(self._pcm_msg(available=False))
++    self._refresh_motion_and_pedal()
++    self._physical()
++    self._physical(ACC_OnOff=True)
++    self._physical()
++    self._set_time(self.now + 250_000)
++    self._demand(True)
++    self._set_time(self.now + 250_000)
++    self._demand(True)
++    self._set_time(self.now + 1)
++    self.assertTrue(self.safety.safety_a.state.chrysler_lateral_main_pending)
++    self._rx(self._pcm_msg(available=True))
++    self.assertFalse(self.safety.safety_a.state.chrysler_lateral_ready)
++    self.assertFalse(self._allowed())
++
++  def test_tx_detects_backup_only_lateral_mode_flag(self):
++    self.safety.safety_a.setup.chrysler_pachypilot_lateral = False
++    self.safety.safety_b.setup.chrysler_pachypilot_lateral = True
++    try:
++      self.assertTrue(self._tx(self._button_msg(cancel=True)))
++      self.safety.safety_a.setup.current_safety_mode = CarParams.SafetyModel.noOutput
++      self.safety.safety_b.setup.current_safety_mode = CarParams.SafetyModel.noOutput
++      self.assertTrue(self._tx(self._button_msg(cancel=True)))
++    finally:
++      self.safety.safety_a.setup.current_safety_mode = self.SAFETY_MODEL
++      self.safety.safety_b.setup.current_safety_mode = self.SAFETY_MODEL
++      self.safety.safety_b.setup.chrysler_pachypilot_lateral = False
++
++  def test_flag_off_and_alternate_platforms_have_no_independent_permission(self):
++    for param in (0, 1 | self.SAFETY_PARAM, 2 | self.SAFETY_PARAM):
++      with self.subTest(param=param):
++        self.safety.set_safety_hooks(self.SAFETY_MODEL, param)
++        self._demand(True)
++        self.assertFalse(self._allowed())
++        self.assertFalse(self.safety.safety_a.setup.chrysler_pachypilot_lateral)
++
++
++if __name__ == "__main__":
++  unittest.main()

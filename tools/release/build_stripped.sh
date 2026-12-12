@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-set -ex
+set -exo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
 
 SOURCE_DIR="$(git -C "$DIR" rev-parse --show-toplevel)"
+# Materialize and exactly verify dependency post-states before enumerating files.
+python3 "$SOURCE_DIR/tools/pachypilot/apply_dependency_patches.py"
 if [ -z "$TARGET_DIR" ]; then
   TARGET_DIR="$(mktemp -d)"
 fi
@@ -35,6 +37,11 @@ echo "[-] copying files T=$SECONDS"
 cd "$SOURCE_DIR"
 ./tools/release/release_files.py | xargs -0 cp -pR --parents -t "$TARGET_DIR" --
 
+# The stripped branch has no submodule metadata. Preserve evidence that its
+# materialized dependency files matched the exact pinned patch post-states.
+python3 "$SOURCE_DIR/tools/pachypilot/apply_dependency_patches.py" --check \
+  --verify-copy "$TARGET_DIR" --record "$TARGET_DIR/pachypilot_dependency_patches.json"
+
 # in the directory
 cd "$TARGET_DIR"
 rm -rf .git/modules/
@@ -54,7 +61,7 @@ echo "[-] committing version $VERSION T=$SECONDS"
 # writing larger objects is faster than compressing them on-device
 git -c core.compression=0 add -f .
 git status
-git -c core.compression=0 commit -a -m "openpilot v$VERSION release
+git -c core.compression=0 -c commit.gpgsign=false commit -a -m "openpilot v$VERSION release
 
 date: $DATETIME
 master commit: $GIT_HASH

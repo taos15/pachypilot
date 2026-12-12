@@ -1,8 +1,34 @@
-name: release
+name: PachyPilot source release
+
 on:
-  schedule:
-    - cron: '0 9 * * *'
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Build a test candidate or promote an existing candidate
+        required: true
+        type: choice
+        options:
+          - candidate
+          - promote
+      source_tag:
+        description: Release-candidate tag on origin/main (for example v0.1.0-rc.1)
+        required: true
+        type: string
+      candidate_sha:
+        description: Promotion only - full 40-character candidate commit SHA
+        required: false
+        type: string
+      device_validation_sha:
+        description: Promotion only - after device validation, re-enter the exact candidate SHA to approve it
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pachypilot-source-release
+  cancel-in-progress: false
 
 env:
   GIT_CONFIG_COUNT: 1
@@ -10,31 +36,117 @@ env:
   GIT_CONFIG_VALUE_0: openpilot/selfdrive/modeld/models/big_driving_tinygrad.pkl
 
 jobs:
-  build_masterci:
-    name: build master-ci
-    runs-on: ubuntu-latest
-    if: github.repository == 'commaai/openpilot'
-    permissions:
-      checks: read
-      contents: write
+  candidate:
+    name: Build and publish source candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    if: >-
+      github.repository == 'taos15/pachypilot' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.operation == 'candidate'
+    environment: pachypilot-test
+    env:
+      PACHYPILOT_SOURCE_DIR: ${{ github.workspace }}
+      PACHYPILOT_SOURCE_TAG: ${{ inputs.source_tag }}
+      PACHYPILOT_CANDIDATE_DIR: ${{ runner.temp }}/pachypilot-candidate
     steps:
-    - name: Wait for green check mark
-      if: ${{ github.event_name == 'schedule' }}
-      uses: lewagon/wait-on-check-action@1d57e2c51a58d812d2765e036a028b6bdb5a6154
-      with:
-        ref: master
-        wait-interval: 30
-        running-workflow-name: 'build master-ci'
-        repo-token: ${{ secrets.GITHUB_TOKEN }}
-        check-regexp: ^((?!.*(build prebuilt|create badges).*).)*$
-    - uses: actions/checkout@v4 # checkout version > v4 breaks nightly release script
-      with:
-        submodules: true
-        fetch-depth: 0
-    - run: ./tools/op.sh setup
-    - name: Push master-ci
-      run: BRANCH=__nightly tools/release/build_stripped.sh
-    - name: Push chestnut nightly
-      run: |
-        ./lfs.py pull --exclude=''
-        INCLUDE_BIG_MODEL=1 BRANCH=__nightly-chestnut tools/release/build_stripped.sh
+      - name: Check out source repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+
+      - name: Pin release helper from main
+        run: install -m 0755 tools/release/pachypilot_release.sh "$RUNNER_TEMP/pachypilot_release.sh"
+
+      - name: Resolve candidate tag on origin/main
+        id: source
+        run: >-
+          "$RUNNER_TEMP/pachypilot_release.sh" resolve-source --checkout
+
+      - name: Fetch packaged LFS content
+        run: ./lfs.py pull
+
+      - name: Install source build dependencies
+        run: ./tools/op.sh setup
+
+      - name: Package and validate source candidate
+        id: build
+        run: >-
+          "$RUNNER_TEMP/pachypilot_release.sh" build-candidate
+
+      - name: Publish only pachypilot-test
+        env:
+          # Fine-grained PAT from this environment, limited to taos15/openpilot Contents: write.
+          PACHYPILOT_TARGET_TOKEN: ${{ secrets.PACHYPILOT_TEST_TOKEN }}
+        run: >-
+          "$RUNNER_TEMP/pachypilot_release.sh" publish-candidate
+
+      - name: Record candidate report
+        run: >-
+          cat "$RUNNER_TEMP/pachypilot-candidate-report.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload candidate report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pachypilot-candidate-${{ inputs.source_tag }}-${{ steps.build.outputs.candidate_sha }}
+          path: ${{ runner.temp }}/pachypilot-candidate-report.json
+          if-no-files-found: error
+          retention-days: 30
+
+  promote:
+    name: Promote exact device-validated candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    if: >-
+      github.repository == 'taos15/pachypilot' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.operation == 'promote'
+    # This environment must require manual reviewer approval. Approval alone is
+    # insufficient: device_validation_sha must also equal the candidate SHA.
+    environment: pachypilot-release
+    env:
+      PACHYPILOT_SOURCE_DIR: ${{ github.workspace }}
+      PACHYPILOT_SOURCE_TAG: ${{ inputs.source_tag }}
+      PACHYPILOT_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      PACHYPILOT_DEVICE_VALIDATION_SHA: ${{ inputs.device_validation_sha }}
+      PACHYPILOT_PROMOTION_DIR: ${{ runner.temp }}/pachypilot-promotion
+    steps:
+      - name: Check out source repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+
+      - name: Pin release helper from main
+        run: install -m 0755 tools/release/pachypilot_release.sh "$RUNNER_TEMP/pachypilot_release.sh"
+
+      - name: Verify candidate, source identity, and device approval
+        id: candidate
+        run: >-
+          "$RUNNER_TEMP/pachypilot_release.sh" prepare-promotion
+
+      - name: Promote only pachypilot-release
+        env:
+          # Separate fine-grained PAT, available only after protected-environment approval.
+          PACHYPILOT_TARGET_TOKEN: ${{ secrets.PACHYPILOT_RELEASE_TOKEN }}
+        run: >-
+          "$RUNNER_TEMP/pachypilot_release.sh" publish-promotion
+
+      - name: Record promotion report
+        run: >-
+          cat "$RUNNER_TEMP/pachypilot-promotion-report.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload promotion report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pachypilot-promotion-${{ inputs.source_tag }}-${{ steps.candidate.outputs.candidate_sha }}
+          path: ${{ runner.temp }}/pachypilot-promotion-report.json
+          if-no-files-found: error
+          retention-days: 90

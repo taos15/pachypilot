@@ -146,6 +146,9 @@ class ModelRenderer(BaseModelRenderer):
     if self._visible > 1e-2:
       self._draw_lane_lines()
       self._draw_path()
+    # PachyPilot: red strip over the adjacent lane line while that blind spot is occupied (jvePilot).
+    # Drawn even while disengaged: it's driver information, not an openpilot state.
+    self._jve_blindspot.draw(self, lead_one, self._draw_offset())
 
     if render_lead_indicator:
       self._update_lead_bars(sm)

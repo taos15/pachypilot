@@ -1,0 +1,32 @@
+diff --git a/board/health.h b/board/health.h
+index 48a86486e857ae9497700c8aa11ffaf1e6fb39ef..7118cc52fbde9ee64ed107b9ebd5416dda0bdf1f 100644
+--- a/board/health.h
++++ b/board/health.h
+@@ -10,6 +10,7 @@
+ #define HEALTH_FLAG_NMI_RESET                (1U << 7)
+ #define HEALTH_FLAG_HARDFAULT_RESET          ((uint16_t)1U << 8)
+ #define HEALTH_FLAG_HEARTBEAT_DISABLED       ((uint16_t)1U << 9)
++#define HEALTH_FLAG_PACHYPILOT_LATERAL_ALLOWED ((uint16_t)1U << 10)
+ 
+ struct __attribute__((packed)) health_t {
+   uint32_t uptime_pkt;
+diff --git a/board/main_comms.h b/board/main_comms.h
+index d39b3826f739de104348b2726c225f1fba31acec..365b3aa26bcfc1dfafa9af63004aeb6dd174101d 100644
+--- a/board/main_comms.h
++++ b/board/main_comms.h
+@@ -28,6 +28,7 @@ static int get_health_pkt(void *dat) {
+   health->flags_pkt |= safety.safety_rx_checks_invalid ? HEALTH_FLAG_SAFETY_RX_CHECKS_INVALID : 0U;
+   health->flags_pkt |= bootkick_reset_triggered ? HEALTH_FLAG_SOM_RESET_TRIGGERED : 0U;
+   health->flags_pkt |= heartbeat_disabled ? HEALTH_FLAG_HEARTBEAT_DISABLED : 0U;
++  health->flags_pkt |= safety_pachypilot_lateral_allowed() ? HEALTH_FLAG_PACHYPILOT_LATERAL_ALLOWED : 0U;
+   health->flags_pkt |= reset_flags;
+ 
+   health->safety_tx_blocked_pkt = safety_tx_blocked;
+@@ -388,6 +389,7 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
+         heartbeat_disabled = false;
+         mpu_safety_open();
+         safety_heartbeat(req->param1 == 1U);
++        safety_pachypilot_lateral_heartbeat(req->param2 == 1U);
+         mpu_safety_close();
+         break;
+       }

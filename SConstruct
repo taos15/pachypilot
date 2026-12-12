@@ -24,6 +24,15 @@ AddOption('--ccflags', action='store', type='string', default='', help='pass arb
 AddOption('--verbose', action='store_true', default=False, help='show full build commands')
 AddOption('--installers', action='store_true', default=False, help='build device installers')
 release = not os.path.exists(File('#.gitmodules').abspath) # file absent on release branch, see release_files.py
+if not release:
+  patch_check = subprocess.run([
+    sys.executable, os.path.join(Dir("#").abspath, "tools/pachypilot/apply_dependency_patches.py"), "--check",
+  ], check=False)
+  if patch_check.returncode != 0:
+    raise SCons.Errors.UserError(
+      "PachyPilot dependencies are not at their exact patched post-state. "
+      "Run: python3 tools/pachypilot/apply_dependency_patches.py"
+    )
 AddOption('--minimal',
           action='store_false',
           dest='extras',

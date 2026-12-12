@@ -2,6 +2,7 @@ import colorsys
 import numpy as np
 import raylib_nb as rl
 from dataclasses import dataclass, field
+from openpilot.pachypilot.ui.jve_blindspot import BlindspotHighlighter
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.polygon import draw_polygon, Gradient
@@ -61,6 +62,9 @@ class ModelRenderer(Widget):
       stops=[],
     )
 
+    # PachyPilot: read-only blind spot lane highlight (Pacifica Hybrid with BSM only)
+    self._jve_blindspot = BlindspotHighlighter()
+
   def set_transform(self, transform: np.ndarray):
     self._car_space_transform = transform.astype(np.float32)
     self._transform_dirty = True
@@ -107,6 +111,8 @@ class ModelRenderer(Widget):
     # Draw elements
     self._draw_lane_lines()
     self._draw_path()
+    # PachyPilot: red strip over the adjacent lane line while that blind spot is occupied (jvePilot)
+    self._jve_blindspot.draw(self, lead_one, self._draw_offset())
 
     if render_lead_indicator and radar_state:
       self._draw_lead_indicator()

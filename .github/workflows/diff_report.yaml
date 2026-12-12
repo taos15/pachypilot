@@ -3,6 +3,9 @@ name: diff report
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
+    branches:
+      - dev
+      - main
 
 jobs:
   comment:

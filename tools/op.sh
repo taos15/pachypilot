@@ -208,6 +208,13 @@ EOF
   et="$(date +%s)"
   echo -e " ↳ [${GREEN}✔${NC}] Submodules installed successfully in $((et - st)) seconds."
 
+  # Direct SCons consumers (including UI/replay workflows) need the same exact
+  # dependency post-state as `op build`. Flattened stripped releases already
+  # contain the patched files and have no submodule checkouts to mutate.
+  if [[ -f "$OPENPILOT_ROOT/.gitmodules" ]]; then
+    op_run_command python3 "$OPENPILOT_ROOT/tools/pachypilot/apply_dependency_patches.py"
+  fi
+
   echo "Installing dependencies..."
   st="$(date +%s)"
   SETUP_SCRIPT="tools/setup_dependencies.sh"
@@ -301,9 +308,21 @@ function op_esim() {
   op_run_command openpilot/common/esim/esim.py "$@"
 }
 
+function op_apply_deps() {
+  op_before_cmd
+  if [[ ! -f "$OPENPILOT_ROOT/.gitmodules" ]]; then
+    echo "Dependency patches are already materialized in this stripped release."
+    return 0
+  fi
+  op_run_command python3 "$OPENPILOT_ROOT/tools/pachypilot/apply_dependency_patches.py"
+}
+
 function op_build() {
   CDIR=$(pwd)
   op_before_cmd
+  if [[ -f "$OPENPILOT_ROOT/.gitmodules" ]]; then
+    op_run_command python3 "$OPENPILOT_ROOT/tools/pachypilot/apply_dependency_patches.py"
+  fi
   cd "$CDIR"
   if [[ -f "/AGNOS" ]]; then
     # needed on AGNOS to not run out of memory
@@ -455,6 +474,7 @@ function op_default() {
   echo -e "  ${BOLD}venv${NC}         Activate the python virtual environment"
   echo -e "  ${BOLD}setup${NC}        Install the 'op' tool and openpilot dependencies"
   echo -e "  ${BOLD}build${NC}        Run the openpilot build system in the current working directory"
+  echo -e "  ${BOLD}apply-deps${NC}   Apply the pinned PachyPilot dependency patches"
   echo -e "  ${BOLD}switch${NC}       Switch to a different git branch with a clean slate (nukes any changes)"
   echo -e "  ${BOLD}start${NC}        Starts (or restarts) openpilot"
   echo -e "  ${BOLD}stop${NC}         Stops openpilot"
@@ -514,6 +534,7 @@ function _op() {
     esim )          shift 1; op_esim "$@" ;;
     setup )         shift 1; op_setup "$@" ;;
     build )         shift 1; op_build "$@" ;;
+    apply-deps )    shift 1; op_apply_deps "$@" ;;
     juggle )        shift 1; op_juggle "$@" ;;
     cabana )        shift 1; op_cabana "$@" ;;
     lint )          shift 1; op_lint "$@" ;;

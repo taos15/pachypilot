@@ -1,0 +1,171 @@
+import importlib
+import re
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from opendbc.car.structs import car
+
+KEY = "jvePilot.settings.blindspotHighlight"
+ECO_KEY = "jvePilot.settings.accEco"
+POLICY_KEYS = {
+  "jvePilot.settings.accEco": ["PERSISTENT", "INT", '"1"'],
+  "jvePilot.settings.autoFollow": ["PERSISTENT", "BOOL", '"1"'],
+  "jvePilot.settings.slowInCurves": ["PERSISTENT", "BOOL", '"1"'],
+}
+
+
+class FakeParams:
+  def __init__(self, value=None, default="1"):
+    self.value = value
+    self.default = default
+    self.reads = 0
+
+  def get(self, key):
+    assert key == KEY
+    self.reads += 1
+    if isinstance(self.value, Exception):
+      raise self.value
+    return self.value
+
+  def get_default_value(self, key):
+    assert key == KEY
+    return self.default
+
+
+class FakeEcoParams:
+  def __init__(self, value=None, default="1"):
+    self.value = value
+    self.default = default
+
+  def get(self, key):
+    assert key == ECO_KEY
+    return self.value
+
+  def get_default_value(self, key):
+    assert key == ECO_KEY
+    return self.default
+
+
+def make_policy_cp(model_year="S"):
+  cp = car.CarParams.new_message()
+  cp.carFingerprint = "CHRYSLER_PACIFICA_2019_HYBRID"
+  cp.brand = "chrysler"
+  cp.pcmCruise = True
+  cp.fingerprintSource = car.CarParams.FingerprintSource.fw
+  cp.carVin = f"2C4RC1N70{model_year}R000000"
+  fw = cp.init("carFw", 2)
+  fw[0].ecu = car.CarParams.Ecu.eps
+  fw[0].fwVersion = b"test EPS"
+  fw[1].ecu = car.CarParams.Ecu.fwdRadar
+  fw[1].fwVersion = b"test radar"
+  return cp.as_reader()
+
+
+class TestParamRegistration(unittest.TestCase):
+  def test_existing_jve_key_is_persistent_bool_default_on(self):
+    header = (Path(__file__).parents[3] / "common" / "params_keys.h").read_text()
+    entries = re.findall(r'\{"jvePilot\.settings\.blindspotHighlight", \{([^}]*)\}\}', header)
+    self.assertEqual(len(entries), 1)
+    flags = [part.strip() for part in entries[0].split(",")]
+    self.assertEqual(flags, ["PERSISTENT", "BOOL", '"1"'])
+
+  def test_stock_acc_policy_keys_keep_existing_types_and_defaults(self):
+    header = (Path(__file__).parents[3] / "common" / "params_keys.h").read_text()
+    for key, expected in POLICY_KEYS.items():
+      with self.subTest(key=key):
+        entries = re.findall(r'\{"' + re.escape(key) + r'", \{([^}]*)\}\}', header)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual([part.strip() for part in entries[0].split(",")], expected)
+
+
+class TestStockAccPolicySettings(unittest.TestCase):
+  def setUp(self):
+    self.modules = mock.patch.dict(sys.modules, {
+      "openpilot.common.params": types.SimpleNamespace(Params=mock.Mock()),
+      "openpilot.selfdrive.ui.ui_state": types.SimpleNamespace(ui_state=types.SimpleNamespace(params=None)),
+    })
+    self.modules.start()
+    sys.modules.pop("openpilot.pachypilot.ui.jve_settings", None)
+    self.settings = importlib.import_module("openpilot.pachypilot.ui.jve_settings")
+
+  def tearDown(self):
+    self.modules.stop()
+    sys.modules.pop("openpilot.pachypilot.ui.jve_settings", None)
+
+  def test_capability_matches_stock_acc_candidate(self):
+    self.assertTrue(self.settings.stock_acc_policy_available(make_policy_cp()))
+    self.assertFalse(self.settings.stock_acc_policy_available(None))
+    self.assertFalse(self.settings.stock_acc_policy_available(make_policy_cp(model_year="R")))
+
+  def test_acc_eco_persisted_values_and_default(self):
+    for value in (0, 1, 2, "0", "1", "2"):
+      with self.subTest(value=value):
+        self.assertEqual(self.settings.read_acc_eco(FakeEcoParams(value=value)), int(value))
+    for value in (None, 3, -1, "bad", True):
+      with self.subTest(fallback=value):
+        self.assertEqual(self.settings.read_acc_eco(FakeEcoParams(value=value)), 1)
+
+
+class TestDisplayPreferences(unittest.TestCase):
+  def setUp(self):
+    self.params_module = types.SimpleNamespace(Params=mock.Mock(side_effect=AssertionError("shared UI params should be used")))
+    self.ui_state_module = types.SimpleNamespace(ui_state=types.SimpleNamespace(params=None))
+    self.modules = mock.patch.dict(sys.modules, {
+      "openpilot.common.params": self.params_module,
+      "openpilot.selfdrive.ui.ui_state": self.ui_state_module,
+    })
+    self.modules.start()
+    sys.modules.pop("openpilot.pachypilot.ui.jve_settings", None)
+    self.settings = importlib.import_module("openpilot.pachypilot.ui.jve_settings")
+
+  def tearDown(self):
+    self.modules.stop()
+    sys.modules.pop("openpilot.pachypilot.ui.jve_settings", None)
+
+  def test_unset_uses_declared_default_on(self):
+    self.assertTrue(self.settings.read_blindspot_highlight(FakeParams(value=None, default="1")))
+
+  def test_unset_without_registry_default_is_still_on(self):
+    self.assertTrue(self.settings.read_blindspot_highlight(FakeParams(value=None, default=None)))
+
+  def test_explicit_values(self):
+    self.assertTrue(self.settings.read_blindspot_highlight(FakeParams(value=True, default=False)))
+    self.assertFalse(self.settings.read_blindspot_highlight(FakeParams(value=False, default=True)))
+    self.assertTrue(self.settings.read_blindspot_highlight(FakeParams(value="1", default="0")))
+    self.assertFalse(self.settings.read_blindspot_highlight(FakeParams(value="0", default="1")))
+    self.assertFalse(self.settings.read_blindspot_highlight(FakeParams(value=None, default="0")))
+    self.assertFalse(self.settings.read_blindspot_highlight(FakeParams(value=None, default=False)))
+
+  def test_refresh_uses_shared_params_and_caches(self):
+    params = FakeParams(value="1")
+    self.ui_state_module.ui_state.params = params
+    prefs = self.settings.DisplayPreferences(refresh_period=1.0)
+    with mock.patch.object(self.settings.time, "monotonic", side_effect=(10.0, 10.5, 11.1)):
+      prefs.refresh()
+      self.assertTrue(prefs.blindspot_highlight)
+      params.value = "0"
+      prefs.refresh()  # cached
+      self.assertTrue(prefs.blindspot_highlight)
+      prefs.refresh()  # period elapsed
+      self.assertFalse(prefs.blindspot_highlight)
+    self.assertEqual(params.reads, 2)
+
+  def test_read_error_keeps_previous_preference(self):
+    params = FakeParams(value="0")
+    self.ui_state_module.ui_state.params = params
+    prefs = self.settings.DisplayPreferences(refresh_period=0.0)
+    prefs.refresh()
+    self.assertFalse(prefs.blindspot_highlight)
+    params.value = RuntimeError("read failed")
+    prefs.refresh()
+    self.assertFalse(prefs.blindspot_highlight)
+    params.value = "1"
+    prefs.refresh()
+    self.assertTrue(prefs.blindspot_highlight)
+
+
+if __name__ == "__main__":
+  unittest.main()

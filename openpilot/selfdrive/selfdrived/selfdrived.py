@@ -18,13 +18,14 @@ from openpilot.common.gps import get_gps_location_service
 
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
-from openpilot.selfdrive.selfdrived.events import Events, ET
+from openpilot.selfdrive.selfdrived.events import Events, ET, EVENTS
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
 
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware import HARDWARE
+from openpilot.pachypilot.lateral_authority import LateralAuthority
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -44,6 +45,18 @@ AlertLevel = log.DriverMonitoringState.AlertLevel
 MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
 
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
+
+
+def pachypilot_demand_blocked(events: Events, CS: car.CarState) -> bool:
+  # Expected stock PCM state is not a host fitness fault. Do not mutate events:
+  # the stock state machine and alerts must continue to observe them unchanged.
+  ignored = {EventName.belowEngageSpeed}
+  if not CS.cruiseState.enabled:
+    ignored.add(EventName.pcmDisable)
+  if not CS.cruiseState.available:
+    ignored.add(EventName.wrongCarMode)
+  blocking_types = (ET.NO_ENTRY, ET.USER_DISABLE, ET.SOFT_DISABLE, ET.IMMEDIATE_DISABLE)
+  return any(event not in ignored and any(et in EVENTS.get(event, {}) for et in blocking_types) for event in events.events)
 
 
 class SelfdriveD:
@@ -132,6 +145,7 @@ class SelfdriveD:
     self.dm_lockout_set = False
     self.dm_uncertain_alerted = False
     self.state_machine = StateMachine()
+    self.lateral_authority = LateralAuthority(self.CP)
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
     # Determine startup event
@@ -477,6 +491,7 @@ class SelfdriveD:
   def data_sample(self):
     _car_state = messaging.recv_one(self.car_state_sock)
     CS = _car_state.carState if _car_state else self.CS_prev
+    self._car_state_observed_at_ns = _car_state.logMonoTime if _car_state is not None and _car_state.valid else None
 
     self.sm.update(0)
 
@@ -544,6 +559,8 @@ class SelfdriveD:
     ss.state = self.state_machine.state
     ss.engageable = not self.events.contains(ET.NO_ENTRY)
     ss.personality = self.personality
+    ss.pachypilotLateralDemand = self.lateral_authority.state.demand
+    ss.pachypilotLateralAuthorized = self.lateral_authority.state.authorized
 
     ss.alertText1 = self.AM.current_alert.alert_text_1
     ss.alertText2 = self.AM.current_alert.alert_text_2
@@ -566,6 +583,12 @@ class SelfdriveD:
   def step(self):
     CS = self.data_sample()
     self.update_events(CS)
+    self.lateral_authority.update(
+      now_ns=time.monotonic_ns(), now_panda_ns=time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)),
+      cs=CS, car_state_observed_at_ns=self._car_state_observed_at_ns,
+      sm=self.sm, initialized=self.initialized, calibrated_pose=self.calibrated_pose,
+      events_blocked=pachypilot_demand_blocked(self.events, CS), lateral_override=self.events.contains(ET.OVERRIDE_LATERAL),
+    )
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
     self.update_alerts(CS)

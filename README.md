@@ -1,44 +1,74 @@
 <div align="center" style="text-align: center;">
 
-<h1>openpilot</h1>
+<h1>PachyPilot</h1>
 
 <p>
-  <b>openpilot is an operating system for robotics.</b>
-  <br>
-  Currently, it upgrades the driver assistance system in 325+ supported cars.
+  <b>A personal openpilot fork for the 2025 Chrysler Pacifica Plug-in Hybrid with factory ACC.</b>
 </p>
 
 <h3>
-  <a href="https://docs.comma.ai">Docs</a>
+  <a href="docs/pachypilot/index.md">Docs</a>
   <span> · </span>
-  <a href="https://docs.comma.ai/contributing/roadmap/">Roadmap</a>
+  <a href="docs/pachypilot/features.md">Feature status</a>
   <span> · </span>
-  <a href="https://github.com/commaai/openpilot/blob/master/docs/CONTRIBUTING.md">Contribute</a>
+  <a href="docs/pachypilot/validation.md">Validation</a>
   <span> · </span>
-  <a href="https://discord.comma.ai">Community</a>
-  <span> · </span>
-  <a href="https://comma.ai/shop">Try it on a comma four</a>
+  <a href="https://github.com/commaai/openpilot">Upstream openpilot</a>
 </h3>
-
-Quick start: `bash <(curl -fsSL openpilot.comma.ai)`
-
-[![openpilot tests](https://github.com/commaai/openpilot/actions/workflows/tests.yaml/badge.svg)](https://github.com/commaai/openpilot/actions/workflows/tests.yaml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![X Follow](https://img.shields.io/twitter/follow/comma_ai)](https://x.com/comma_ai)
-[![Discord](https://img.shields.io/discord/469524606043160576)](https://discord.comma.ai)
 
 </div>
 
-<table>
-  <tr>
-    <td><a href="https://youtu.be/NmBfgOanCyk" title="Video By Greer Viau"><img src="https://github.com/commaai/openpilot/assets/8762862/2f7112ae-f748-4f39-b617-fabd689c3772"></a></td>
-    <td><a href="https://youtu.be/VHKyqZ7t8Gw" title="Video By Logan LeGrand"><img src="https://github.com/commaai/openpilot/assets/8762862/92351544-2833-40d7-9e0b-7ef7ae37ec4c"></a></td>
-    <td><a href="https://youtu.be/SUIZYzxtMQs" title="A drive to Taco Bell"><img src="https://github.com/commaai/openpilot/assets/8762862/05ceefc5-2628-439c-a9b2-89ce77dc6f63"></a></td>
-  </tr>
-</table>
+> [!WARNING]
+> **PachyPilot is a personal engineering build for controlled testing and development of potential upstream pull requests. It is not production software or validated for road use.** No PachyPilot build has run on a comma 3X, a comma four, or in a car. No tested binary or published installation URL is available.
 
+## What PachyPilot is
 
-## Using openpilot in a car
+PachyPilot builds on [openpilot](https://github.com/commaai/openpilot) and targets exactly one vehicle: the **2025 Chrysler Pacifica PHEV with factory Adaptive Cruise Control**. On this car, upstream openpilot steers and leaves throttle and brakes to the stock OEM ACC.
+
+PachyPilot's baseline is upstream openpilot commit `825e2ae25` (openpilot 0.11.3), and the `dev` branch keeps upstream's full history.
+
+## Feature status
+
+Implementation is in progress on `dev`; none of these changes has completed hardware or vehicle validation. The stock-ACC experiments share one dedicated default-off setting, and independent lateral control has a separate default-off setting. Enabling instructions will not be published before successful verification. See [Feature status](docs/pachypilot/features.md).
+
+* **Hybrid ACC (automatic set speed), Auto Follow, ACC Eco, and slow in curves:** experimental implementations are in review. Stock OEM ACC retains throttle and brake control.
+* **jvePilot steering torque tune:** currently wired, pending verification.
+* **Independent lateral control:** experimental and in review. Lateral demand requires the physical switch, and braking, cancellation, or a fault removes lateral authority.
+* **ACC Ready on Start:** dropped. PachyPilot does not activate factory ACC at startup; the driver turns it on manually.
+* **Read-only UI indicators:** wired in **both UI layouts**, the comma 3X layout and the comma four (`mici`) layout. A read-only blind-spot lane-highlight toggle is also wired. These displays send nothing to the car.
+
+These features are modeled on [jvePilot](https://github.com/j-vanetten/openpilot) by John Van Etten. jvePilot's history is not imported. See [Provenance and credits](docs/pachypilot/provenance.md).
+
+## Hardware status
+
+| Device | Status |
+|--------|--------|
+| comma 3X | Physical validation gate. Untested. |
+| comma four | Untested on hardware |
+
+PachyPilot uses the comma device's integrated Panda; no separate hardware Panda is part of the build.
+
+## Install
+
+There is **no tested PachyPilot binary and no published PachyPilot installation URL**. Installation and experimental-feature enabling instructions are intentionally not provided before successful verification.
+
+See [Install and branches](docs/pachypilot/install.md).
+
+## Development and releases
+
+* PachyPilot uses Semantic Versioning, separate from openpilot's version numbers.
+* Changes go through a pull request to `dev`, then `dev` is merged to `main`, then a candidate build is published to `pachypilot-test`. That same artifact is promoted to `pachypilot-release` only after it passes validation.
+* Remotes: `origin` is [taos15/pachypilot](https://github.com/taos15/pachypilot), `upstream` is [commaai/openpilot](https://github.com/commaai/openpilot), and `installer` is [taos15/openpilot](https://github.com/taos15/openpilot), which holds installer branches and archives.
+
+See [Releases](docs/pachypilot/releases.md).
+
+## Upstream openpilot
+
+PachyPilot is built on openpilot by [comma](https://comma.ai/). The upstream openpilot README content below is kept for reference and still applies to the upstream code in this repository, including the license, warranty disclaimer, and data-collection notes. The links and branch tables in it refer to **upstream openpilot**, not PachyPilot.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+### Using openpilot in a car
 
 To use openpilot in a car, you need four things:
 1. **Supported Device:** a comma four, available at [comma.ai/shop/comma-four](https://comma.ai/shop/comma-four).
@@ -49,7 +79,7 @@ To use openpilot in a car, you need four things:
 We have detailed instructions for [how to install the harness and device in a car](https://comma.ai/setup). Note that it's possible to run openpilot on [other hardware](https://blog.comma.ai/self-driving-car-for-free/), although it's not plug-and-play.
 
 
-### Branches
+#### Branches
 
 Running `master` and other branches directly is supported, but it's recommended to run one of the following prebuilt branches:
 
@@ -67,7 +97,7 @@ For [chestnut](https://comma.ai/shop/chestnut), use the following installer URLs
 | `nightly-chestnut`           | installer.comma.ai/commaai/nightly-chestnut                | This is the bleeding edge development branch. Do not expect this to be stable.      |
 | `nightly-chestnut-dev`       | installer.comma.ai/commaai/nightly-chestnut-dev            | Same as nightly, but includes experimental development features for some cars.      |
 
-## To start developing openpilot
+### To start developing openpilot
 
 openpilot is developed by [comma](https://comma.ai/) and by users like you. We welcome both pull requests and issues on [GitHub](https://github.com/commaai/openpilot).
 
@@ -79,7 +109,7 @@ openpilot is developed by [comma](https://comma.ai/) and by users like you. We w
 
 Want to get paid to work on openpilot? [comma is hiring](https://comma.ai/jobs#open-positions) and offers lots of [bounties](https://comma.ai/bounties) for external contributors.
 
-## Safety and Testing
+### Safety and Testing
 
 * openpilot observes [ISO26262](https://en.wikipedia.org/wiki/ISO_26262) guidelines, see [SAFETY.md](docs/SAFETY.md) for more details.
 * openpilot has software-in-the-loop [tests](.github/workflows/tests.yaml) that run on every commit.

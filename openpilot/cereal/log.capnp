@@ -576,6 +576,9 @@ struct PandaState @0xa7649e2575e4591e {
   nmiReset @40 :Bool;
   hardfaultReset @41 :Bool;
 
+  # Independent firmware lateral permission; not a host demand or authorization.
+  pachypilotLateralAllowed @42 :Bool = false;
+
   enum FaultStatus {
     none @0;
     faultTemp @1;
@@ -829,6 +832,11 @@ struct SelfdriveState {
 
   # configurable driving settings
   personality @11 :LongitudinalPersonality;
+
+  # Requested independent lateral lease; not an authorization signal.
+  pachypilotLateralDemand @14 :Bool = false;
+  # Healthy host with current firmware permission and no stock ACC steering.
+  pachypilotLateralAuthorized @15 :Bool = false;
 
   enum AudibleAlert {
     none @0;

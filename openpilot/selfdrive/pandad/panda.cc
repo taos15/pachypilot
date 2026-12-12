@@ -115,8 +115,8 @@ void Panda::set_power_saving(bool power_saving) {
 }
 
 
-void Panda::send_heartbeat(bool engaged) {
-  handle->control_write(0xf3, engaged, 0);
+void Panda::send_heartbeat(bool engaged, bool pachypilot_lateral_demand) {
+  handle->control_write(0xf3, engaged, pachypilot_lateral_demand);
 }
 
 
