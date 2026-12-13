@@ -18,7 +18,6 @@ jobs:
       GIT_CONFIG_VALUE_0: openpilot/selfdrive/modeld/models/big_driving_tinygrad.pkl
       PACHYPILOT_SOURCE_DIR: ${{ github.workspace }}
       PACHYPILOT_SOURCE_TAG: v0.1.0-rc.2
-      PACHYPILOT_CANDIDATE_DIR: ${{ runner.temp }}/pachypilot-candidate
     steps:
       - name: Check out source repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -44,6 +43,7 @@ jobs:
       - name: Package and validate rc.2
         id: build
         run: |
+          export PACHYPILOT_CANDIDATE_DIR="$RUNNER_TEMP/pachypilot-candidate"
           "$RUNNER_TEMP/pachypilot_release.sh" build-candidate
 
       - name: Publish only pachypilot-test
@@ -56,7 +56,7 @@ jobs:
 
           target_url="https://github.com/taos15/openpilot.git"
           target_ref="refs/heads/pachypilot-test"
-          candidate_dir="$PACHYPILOT_CANDIDATE_DIR"
+          candidate_dir="$RUNNER_TEMP/pachypilot-candidate"
           source_sha="$(git -C "$PACHYPILOT_SOURCE_DIR" rev-parse --verify "refs/tags/$PACHYPILOT_SOURCE_TAG^{commit}")"
 
           [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
