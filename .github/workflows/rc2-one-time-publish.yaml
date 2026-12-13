@@ -1,0 +1,88 @@
+name: Temporary rc.2 candidate publish
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    if: github.repository == 'taos15/pachypilot' && github.ref == 'refs/heads/main'
+    environment: pachypilot-test
+    env:
+      GIT_CONFIG_COUNT: 1
+      GIT_CONFIG_KEY_0: lfs.fetchexclude
+      GIT_CONFIG_VALUE_0: openpilot/selfdrive/modeld/models/big_driving_tinygrad.pkl
+      PACHYPILOT_SOURCE_DIR: ${{ github.workspace }}
+      PACHYPILOT_SOURCE_TAG: v0.1.0-rc.2
+      PACHYPILOT_CANDIDATE_DIR: ${{ runner.temp }}/pachypilot-candidate
+    steps:
+      - name: Check out source repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+
+      - name: Pin release helper from main
+        run: install -m 0755 tools/release/pachypilot_release.sh "$RUNNER_TEMP/pachypilot_release.sh"
+
+      - name: Resolve rc.2 source tag
+        run: |
+          "$RUNNER_TEMP/pachypilot_release.sh" resolve-source --checkout
+
+      - name: Fetch packaged LFS content
+        run: ./lfs.py pull
+
+      - name: Install source build dependencies
+        run: ./tools/op.sh setup
+
+      - name: Package and validate rc.2
+        id: build
+        run: |
+          "$RUNNER_TEMP/pachypilot_release.sh" build-candidate
+
+      - name: Publish only pachypilot-test
+        env:
+          PACHYPILOT_TEST_TOKEN: ${{ secrets.PACHYPILOT_TEST_TOKEN }}
+          CANDIDATE_SHA: ${{ steps.build.outputs.candidate_sha }}
+          EXPECTED_TARGET_SHA: 50de61270cfbcddfde6a86ec56a8ebd3f47099a8
+        run: |
+          set -euo pipefail
+
+          target_url="https://github.com/taos15/openpilot.git"
+          target_ref="refs/heads/pachypilot-test"
+          candidate_dir="$PACHYPILOT_CANDIDATE_DIR"
+          source_sha="$(git -C "$PACHYPILOT_SOURCE_DIR" rev-parse --verify "refs/tags/$PACHYPILOT_SOURCE_TAG^{commit}")"
+
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git -C "$candidate_dir" rev-parse HEAD)" == "$CANDIDATE_SHA" ]]
+          [[ "$(cat "$candidate_dir/git_src_commit")" == "$source_sha" ]]
+          [[ -z "$(git -C "$candidate_dir" status --porcelain)" ]]
+          [[ ! -e "$candidate_dir/prebuilt" && ! -e "$candidate_dir/.gitmodules" ]]
+          for trailer in \
+            "PachyPilot-Source-Tag: $PACHYPILOT_SOURCE_TAG" \
+            "PachyPilot-Source-SHA: $source_sha" \
+            "PachyPilot-Package-Validation: manager-build-and-clean-tree-passed"; do
+            [[ "$(git -C "$candidate_dir" show -s --format=%B HEAD | grep -Fxc -- "$trailer")" == 1 ]]
+          done
+
+          [[ -n "$PACHYPILOT_TEST_TOKEN" ]]
+          encoded="$(printf 'x-access-token:%s' "$PACHYPILOT_TEST_TOKEN" | base64 | tr -d '\n')"
+          auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $encoded")
+          listing="$(git "${auth[@]}" ls-remote --refs "$target_url" "$target_ref")"
+          read -r observed_sha observed_ref extra <<< "$listing"
+          [[ "$observed_sha" == "$EXPECTED_TARGET_SHA" && "$observed_ref" == "$target_ref" && -z "${extra:-}" ]]
+
+          GIT_LFS_SKIP_PUSH=1 git -C "$candidate_dir" "${auth[@]}" -c core.hooksPath=/dev/null \
+            push --force-with-lease="$target_ref:$EXPECTED_TARGET_SHA" "$target_url" "$CANDIDATE_SHA:$target_ref"
+
+          listing="$(git "${auth[@]}" ls-remote --refs "$target_url" "$target_ref")"
+          read -r observed_sha observed_ref extra <<< "$listing"
+          [[ "$observed_sha" == "$CANDIDATE_SHA" && "$observed_ref" == "$target_ref" && -z "${extra:-}" ]]
+          echo "Published validated rc.2 candidate $CANDIDATE_SHA to taos15/openpilot:pachypilot-test"
+          echo "Published candidate: \`$CANDIDATE_SHA\` to \`taos15/openpilot:pachypilot-test\`." >> "$GITHUB_STEP_SUMMARY"
