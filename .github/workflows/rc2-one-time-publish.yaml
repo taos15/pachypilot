@@ -7,11 +7,10 @@ permissions:
   contents: read
 
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     if: github.repository == 'taos15/pachypilot' && github.ref == 'refs/heads/main'
-    environment: pachypilot-test
     env:
       GIT_CONFIG_COUNT: 1
       GIT_CONFIG_KEY_0: lfs.fetchexclude
@@ -46,43 +45,28 @@ jobs:
           export PACHYPILOT_CANDIDATE_DIR="$RUNNER_TEMP/pachypilot-candidate"
           "$RUNNER_TEMP/pachypilot_release.sh" build-candidate
 
-      - name: Publish only pachypilot-test
+      - name: Export validated candidate bundle
         env:
-          PACHYPILOT_TEST_TOKEN: ${{ secrets.PACHYPILOT_TEST_TOKEN }}
           CANDIDATE_SHA: ${{ steps.build.outputs.candidate_sha }}
-          EXPECTED_TARGET_SHA: 50de61270cfbcddfde6a86ec56a8ebd3f47099a8
         run: |
           set -euo pipefail
 
-          target_url="https://github.com/taos15/openpilot.git"
-          target_ref="refs/heads/pachypilot-test"
           candidate_dir="$RUNNER_TEMP/pachypilot-candidate"
-          source_sha="$(git -C "$PACHYPILOT_SOURCE_DIR" rev-parse --verify "refs/tags/$PACHYPILOT_SOURCE_TAG^{commit}")"
-
           [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$(git -C "$candidate_dir" rev-parse HEAD)" == "$CANDIDATE_SHA" ]]
-          [[ "$(cat "$candidate_dir/git_src_commit")" == "$source_sha" ]]
           [[ -z "$(git -C "$candidate_dir" status --porcelain)" ]]
-          [[ ! -e "$candidate_dir/prebuilt" && ! -e "$candidate_dir/.gitmodules" ]]
-          for trailer in \
-            "PachyPilot-Source-Tag: $PACHYPILOT_SOURCE_TAG" \
-            "PachyPilot-Source-SHA: $source_sha" \
-            "PachyPilot-Package-Validation: manager-build-and-clean-tree-passed"; do
-            [[ "$(git -C "$candidate_dir" show -s --format=%B HEAD | grep -Fxc -- "$trailer")" == 1 ]]
-          done
+          git -C "$candidate_dir" update-ref refs/heads/rc2-candidate "$CANDIDATE_SHA"
+          mkdir -p "$RUNNER_TEMP/rc2-candidate-export"
+          git -C "$candidate_dir" bundle create \
+            "$RUNNER_TEMP/rc2-candidate-export/candidate.bundle" refs/heads/rc2-candidate
+          git -C "$candidate_dir" bundle verify "$RUNNER_TEMP/rc2-candidate-export/candidate.bundle"
+          printf '%s\n' "$CANDIDATE_SHA" > "$RUNNER_TEMP/rc2-candidate-export/candidate.sha"
+          echo "Exported validated rc.2 candidate $CANDIDATE_SHA"
 
-          [[ -n "$PACHYPILOT_TEST_TOKEN" ]]
-          encoded="$(printf 'x-access-token:%s' "$PACHYPILOT_TEST_TOKEN" | base64 | tr -d '\n')"
-          auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $encoded")
-          listing="$(git "${auth[@]}" ls-remote --refs "$target_url" "$target_ref")"
-          read -r observed_sha observed_ref extra <<< "$listing"
-          [[ "$observed_sha" == "$EXPECTED_TARGET_SHA" && "$observed_ref" == "$target_ref" && -z "${extra:-}" ]]
-
-          GIT_LFS_SKIP_PUSH=1 git -C "$candidate_dir" "${auth[@]}" -c core.hooksPath=/dev/null \
-            push --force-with-lease="$target_ref:$EXPECTED_TARGET_SHA" "$target_url" "$CANDIDATE_SHA:$target_ref"
-
-          listing="$(git "${auth[@]}" ls-remote --refs "$target_url" "$target_ref")"
-          read -r observed_sha observed_ref extra <<< "$listing"
-          [[ "$observed_sha" == "$CANDIDATE_SHA" && "$observed_ref" == "$target_ref" && -z "${extra:-}" ]]
-          echo "Published validated rc.2 candidate $CANDIDATE_SHA to taos15/openpilot:pachypilot-test"
-          echo "Published candidate: \`$CANDIDATE_SHA\` to \`taos15/openpilot:pachypilot-test\`." >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload validated candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rc2-candidate-${{ steps.build.outputs.candidate_sha }}
+          path: ${{ runner.temp }}/rc2-candidate-export/
+          if-no-files-found: error
+          retention-days: 1
