@@ -7,7 +7,6 @@ from typing import Protocol
 
 from opendbc.car.chrysler.values import CAR
 from opendbc.car.structs import car
-from opendbc.car.vin import is_valid_vin
 from openpilot.pachypilot.cruise.driver_session import FRESHNESS_NS, DriverCruiseSession
 from openpilot.pachypilot.cruise.policy import CruisePolicy, CruisePolicySample
 from openpilot.pachypilot.cruise.settings import CURVE_CONFIG, CruiseSettings
@@ -37,18 +36,22 @@ class AccReadback(Protocol):
   def observed_set_speed_mps(self) -> float: ...
 
 
-def is_2025_pacifica_phev(cp: car.CarParams) -> bool:
-  # The platform alone includes multiple years. For the matching modern
-  # Chrysler platform the North American VIN year code for 2025 is S.
+def supports_pacifica_features(cp: car.CarParams) -> bool:
+  """Use opendbc's resolved platform, not a second vehicle identification rule."""
   return (
     cp.carFingerprint == CAR.CHRYSLER_PACIFICA_2019_HYBRID
     and cp.brand == "chrysler"
     and cp.pcmCruise
-    and cp.fingerprintSource == car.CarParams.FingerprintSource.fw
+    and not (cp.passive or cp.dashcamOnly or cp.openpilotLongitudinalControl or cp.notCar)
+  )
+
+
+def has_pacifica_activation_evidence(cp: car.CarParams) -> bool:
+  """Keep the actuation guard separate from whether openpilot recognized the car."""
+  return (
+    cp.fingerprintSource == car.CarParams.FingerprintSource.fw
+    and not cp.fuzzyFingerprint
     and {'eps', 'fwdRadar'}.issubset(str(fw.ecu) for fw in cp.carFw if fw.fwVersion)
-    and not (cp.passive or cp.dashcamOnly or cp.openpilotLongitudinalControl or cp.notCar or cp.fuzzyFingerprint)
-    and is_valid_vin(cp.carVin)
-    and cp.carVin[9] == "S"
   )
 
 

@@ -6,7 +6,7 @@ from opendbc.car.car_helpers import interfaces
 from opendbc.car.chrysler.values import CAR
 from opendbc.car.structs import car
 from openpilot.pachypilot.cruise.driver_session import SETTLING_WINDOW_NS
-from openpilot.pachypilot.cruise.live import CruiseTargets, LiveCruise, is_2025_pacifica_phev
+from openpilot.pachypilot.cruise.live import CruiseTargets, LiveCruise, has_pacifica_activation_evidence, supports_pacifica_features
 from openpilot.pachypilot.cruise.settings import CruiseSettings
 
 
@@ -23,25 +23,42 @@ class Readback:
 
 
 class TestVehicleScope(unittest.TestCase):
-  def test_stock_2025_exact_match_only(self):
+  def setUp(self):
     platform = CAR.CHRYSLER_PACIFICA_2019_HYBRID
-    cp = interfaces[platform].get_non_essential_params(platform)
-    self.assertFalse(is_2025_pacifica_phev(cp))
-    cp.carVin = '2C4RC1N70SR000000'
-    self.assertFalse(is_2025_pacifica_phev(cp))
+    self.cp = interfaces[platform].get_non_essential_params(platform)
+
+  def test_native_platform_does_not_need_vin_or_exact_firmware(self):
+    cp = self.cp
+    cp.fingerprintSource = car.CarParams.FingerprintSource.can
+    for vin in ('', '0' * 17, *(f'2C4RC1N70{year}R000000' for year in 'RSTV')):
+      with self.subTest(vin=vin):
+        cp.carVin = vin
+        self.assertTrue(supports_pacifica_features(cp))
+
+  def test_incompatible_platform_or_vehicle_mode(self):
+    for key, value in (('carFingerprint', CAR.CHRYSLER_PACIFICA_2020), ('pcmCruise', False), ('passive', True),
+                       ('dashcamOnly', True), ('openpilotLongitudinalControl', True), ('notCar', True)):
+      with self.subTest(key=key):
+        cp = self.cp.as_reader().as_builder()
+        setattr(cp, key, value)
+        self.assertFalse(supports_pacifica_features(cp))
+
+  def test_activation_guard_requires_native_exact_firmware_but_not_vin(self):
+    cp = self.cp
+    self.assertFalse(has_pacifica_activation_evidence(cp))
     cp.fingerprintSource = car.CarParams.FingerprintSource.fw
     fw = cp.init('carFw', 2)
     fw[0].ecu = car.CarParams.Ecu.eps
     fw[0].fwVersion = b'test EPS'
-    self.assertFalse(is_2025_pacifica_phev(cp))
+    self.assertFalse(has_pacifica_activation_evidence(cp))
     fw[1].ecu = car.CarParams.Ecu.fwdRadar
     fw[1].fwVersion = b'test radar'
-    self.assertTrue(is_2025_pacifica_phev(cp))
+    self.assertTrue(has_pacifica_activation_evidence(cp))
     cp.fuzzyFingerprint = True
-    self.assertFalse(is_2025_pacifica_phev(cp))
+    self.assertFalse(has_pacifica_activation_evidence(cp))
     cp.fuzzyFingerprint = False
-    cp.carVin = '2C4RC1N70RR000000'
-    self.assertFalse(is_2025_pacifica_phev(cp))
+    cp.fingerprintSource = car.CarParams.FingerprintSource.fixed
+    self.assertFalse(has_pacifica_activation_evidence(cp))
 
 
 class TestLiveCruise(unittest.TestCase):

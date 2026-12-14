@@ -2,9 +2,11 @@
 import time
 from typing import Protocol
 
+from opendbc.car.chrysler.values import CAR
 from openpilot.common.params import Params
-from openpilot.pachypilot.cruise.live import is_2025_pacifica_phev
+from openpilot.pachypilot.cruise.live import has_pacifica_activation_evidence, supports_pacifica_features
 from openpilot.pachypilot.cruise.settings import AUTO_FOLLOW_PARAM, CURVE_PARAM, ECO_PARAM
+from openpilot.pachypilot.vehicle_selection import SELECTED_VEHICLE_PARAM
 from openpilot.selfdrive.ui.ui_state import ui_state
 
 # Same key as jvePilot yellow e72ca1ac, so existing user preferences carry over.
@@ -29,21 +31,56 @@ LATERAL_TEST_DESCRIPTION = (
   "Experimental and not yet validated. Steering independently of factory ACC requires a deliberate physical " +
   "switch action; braking, cancellation, or a fault removes authorization."
 )
-VEHICLE_ELIGIBLE_TITLE = "Vehicle: eligible"
+
 VEHICLE_NOT_DETECTED_TITLE = "Vehicle: not detected yet"
-VEHICLE_NOT_SUPPORTED_TITLE = "Vehicle: not supported"
-VEHICLE_ELIGIBLE_DESCRIPTION = (
-  "2025 Pacifica Hybrid detected. Experimental and policy settings can be changed while parked and apply on your next drive."
-)
+VEHICLE_NOT_RECOGNIZED_TITLE = "Vehicle: not recognized"
 VEHICLE_NOT_DETECTED_DESCRIPTION = (
-  "Start the car once so PachyPilot can identify a 2025 Pacifica Hybrid. All settings stay visible; " +
-  "experimental and policy controls unlock after detection."
+  "Start the car once so PachyPilot can identify the native vehicle platform. " +
+  "Identification and experimental feature availability are shown separately."
 )
-VEHICLE_NOT_SUPPORTED_DESCRIPTION = (
-  "PachyPilot experimental and policy settings support only the 2025 Pacifica Hybrid. " +
-  "They remain visible but cannot be changed on this vehicle."
+VEHICLE_NOT_RECOGNIZED_DESCRIPTION = (
+  "The native identification result is MOCK, so no vehicle platform was recognized. " +
+  "A selection request does not replace this result unless native checks corroborate it."
 )
-SETTING_INSTRUCTIONS = "Only for a 2025 Pacifica Hybrid. Start the car once for detection. Park to change; applies on your next drive."
+
+FEATURE_NOT_DETECTED_TITLE = "Experimental activation: not available yet"
+FEATURE_AVAILABLE_TITLE = "Experimental activation: available"
+FEATURE_UNAVAILABLE_TITLE = "Experimental activation: unavailable"
+FEATURE_NOT_DETECTED_DESCRIPTION = "Start the car once to check platform compatibility and native activation evidence."
+FEATURE_AVAILABLE_DESCRIPTION = (
+  "Activation toggles and policy preferences can be changed while parked. " +
+  "Policy preferences do not enable experimental behavior by themselves."
+)
+FEATURE_EVIDENCE_REQUIRED_DESCRIPTION = (
+  "The platform is compatible, so policy preferences can be changed while parked. " +
+  "Native activation evidence is still required before either experimental activation toggle can be enabled."
+)
+FEATURE_UNAVAILABLE_DESCRIPTION = (
+  "The identified platform or its current vehicle capabilities are not compatible with PachyPilot experimental features. " +
+  "All experimental controls remain visible but cannot be changed."
+)
+
+SUPPORTED_MANUAL_VEHICLE = CAR.CHRYSLER_PACIFICA_2019_HYBRID.value
+VEHICLE_SELECTION_TITLE = "Vehicle selection"
+VEHICLE_SELECTION_TITLE_MICI = "vehicle selection"
+VEHICLE_SELECTION_OPTIONS = ("Auto detect", "Pacifica Hybrid")
+VEHICLE_SELECTION_OPTIONS_MICI = ("auto detect", "pacifica hybrid")
+VEHICLE_SELECTION_DESCRIPTION = (
+  "Auto detect is recommended. Selection changes take effect on the next vehicle startup. " +
+  "Experimental activation still requires native vehicle evidence. Park to change."
+)
+VEHICLE_SELECTION_DESCRIPTION_MICI = (
+  "Auto detect is recommended.\nSelection changes take effect on the next vehicle startup.\n" +
+  "Experimental activation still requires native vehicle evidence.\nPark to change."
+)
+
+ACTIVATION_SETTING_INSTRUCTIONS = (
+  "Requires a compatible vehicle and native activation evidence. Park to change; applies on your next drive."
+)
+POLICY_SETTING_INSTRUCTIONS = (
+  "Requires a compatible vehicle. This preference does not enable experimental behavior by itself. " +
+  "Park to change; applies on your next drive."
+)
 
 # These preferences customize the behavior enabled by STOCK_ACC_TEST_PARAM.
 STOCK_ACC_POLICY_PARAMS = frozenset({AUTO_FOLLOW_PARAM, CURVE_PARAM, ECO_PARAM})
@@ -79,37 +116,87 @@ def read_blindspot_highlight(params: DisplayParams) -> bool:
 
 
 def stock_acc_policy_available(CP) -> bool:
-  """Match the exact vehicle capability used by the stock-ACC test candidate."""
+  """Check platform and capability compatibility without requiring activation evidence."""
   if CP is None:
     return False
   try:
-    return is_2025_pacifica_phev(CP)
+    return supports_pacifica_features(CP)
+  except (AttributeError, IndexError):
+    return False
+
+
+def experimental_activation_available(CP) -> bool:
+  """Activation requires both a compatible platform and native activation evidence."""
+  if not stock_acc_policy_available(CP):
+    return False
+  try:
+    return has_pacifica_activation_evidence(CP)
   except (AttributeError, IndexError):
     return False
 
 
 def vehicle_status(CP) -> tuple[str, str]:
-  """Describe support without hiding controls when CarParams is unavailable."""
+  """Report native identification independently of feature availability."""
   if CP is None:
     return VEHICLE_NOT_DETECTED_TITLE, VEHICLE_NOT_DETECTED_DESCRIPTION
+  platform = str(CP.carFingerprint)
+  if platform == "MOCK":
+    return VEHICLE_NOT_RECOGNIZED_TITLE, VEHICLE_NOT_RECOGNIZED_DESCRIPTION
+  source = str(CP.fingerprintSource)
+  platform_name = "Pacifica Hybrid" if platform == SUPPORTED_MANUAL_VEHICLE else platform
+  if source == "fixed":
+    description = "Identification source: fixed. A fixed/manual platform source was used for this startup."
+  else:
+    description = f"Identification source: {source}. This is the native automatic result."
+  return f"Vehicle: {platform_name} ({source})", description
+
+
+def feature_status(CP) -> tuple[str, str]:
+  """Report activation availability without conflating it with identification."""
+  if CP is None:
+    return FEATURE_NOT_DETECTED_TITLE, FEATURE_NOT_DETECTED_DESCRIPTION
+  if experimental_activation_available(CP):
+    return FEATURE_AVAILABLE_TITLE, FEATURE_AVAILABLE_DESCRIPTION
   if stock_acc_policy_available(CP):
-    return VEHICLE_ELIGIBLE_TITLE, VEHICLE_ELIGIBLE_DESCRIPTION
-  return VEHICLE_NOT_SUPPORTED_TITLE, VEHICLE_NOT_SUPPORTED_DESCRIPTION
+    return FEATURE_UNAVAILABLE_TITLE, FEATURE_EVIDENCE_REQUIRED_DESCRIPTION
+  return FEATURE_UNAVAILABLE_TITLE, FEATURE_UNAVAILABLE_DESCRIPTION
 
 
 def vehicle_settings_enabled(CP, offroad: bool) -> bool:
+  """Policy preferences need only a compatible platform and a parked vehicle."""
   return offroad and stock_acc_policy_available(CP)
 
 
-def setting_description(description: str, CP) -> str:
+def experimental_settings_enabled(CP, offroad: bool) -> bool:
+  """Activation toggles additionally require native activation evidence."""
+  return offroad and experimental_activation_available(CP)
+
+
+def setting_description(description: str, CP, activation: bool = False) -> str:
   """Keep the reason a disabled control cannot be used in its own description."""
   if CP is None:
-    requirement = "Start the car once so PachyPilot can identify a 2025 Pacifica Hybrid."
+    requirement = "Start the car once so PachyPilot can identify the vehicle."
   elif not stock_acc_policy_available(CP):
-    requirement = "Available only on a 2025 Pacifica Hybrid."
+    requirement = "This experimental setting is unavailable on the identified vehicle."
+  elif activation and not experimental_activation_available(CP):
+    requirement = "Experimental activation requires native activation evidence."
   else:
     requirement = ""
   return " ".join(part for part in (description, requirement, "Park to change; applies on your next drive.") if part)
+
+
+def selected_vehicle_index(params: DisplayParams) -> int:
+  """Unset, empty, and unknown values all retain the native Auto detect default."""
+  return 1 if params.get(SELECTED_VEHICLE_PARAM) == SUPPORTED_MANUAL_VEHICLE else 0
+
+
+def selected_vehicle_value(index: int) -> str | None:
+  """Map the two UI choices to the persistent string representation."""
+  if index == 0:
+    return ""
+  if index == 1:
+    return SUPPORTED_MANUAL_VEHICLE
+  return None
 
 
 def read_acc_eco(params: DisplayParams) -> int:

@@ -28,7 +28,17 @@ The feature set is modeled on [jvePilot](https://github.com/j-vanetten/openpilot
 
 ## Baseline: upstream openpilot on this car
 
-PachyPilot targets exactly the **2025 Chrysler Pacifica PHEV with factory Adaptive Cruise Control**. On the Pacifica Hybrid, upstream openpilot only steers. Throttle and brakes stay with the stock OEM ACC, and openpilot does not command acceleration. See the Pacifica Hybrid row in [CARS.md](../CARS.md) for the upstream minimum engage and steering speeds.
+PachyPilot's release target and hardware-validation target is the **2025 Chrysler Pacifica PHEV with factory Adaptive Cruise Control**. On the Pacifica Hybrid, upstream openpilot only steers. Throttle and brakes stay with the stock OEM ACC, and openpilot does not command acceleration. See the Pacifica Hybrid row in [CARS.md](../CARS.md) for the upstream minimum engage and steering speeds.
+
+## Vehicle identification
+
+PachyPilot uses opendbc's resolved platform instead of a separate model-year rule. Its Pacifica features key on the native `CHRYSLER_PACIFICA_2019_HYBRID` platform, which upstream currently lists as the Pacifica Hybrid 2019–25. Later model years that resolve to the same native platform are not excluded by year. This describes code eligibility only: it is not a claim that any year, including 2025, has been validated on hardware or in a vehicle.
+
+Automatic detection is the default. A manual vehicle selection is also available, with these limits:
+
+* It is applied only when fresh (not cached) exact firmware evidence matches the selected platform and native detection did not resolve the car on its own.
+* It never overrides a conflicting native result. If native detection resolves a different platform, the native result stands. An unknown or empty selection falls back to automatic detection.
+* An applied manual choice is recorded as a fixed fingerprint, not a firmware fingerprint. The experimental stock-ACC and independent lateral functions require a firmware fingerprint, so a manual choice cannot turn them on.
 
 ## Upstream safety constraint and experimental work
 
