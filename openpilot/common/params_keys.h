@@ -144,6 +144,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ChestnutRetry", {CLEAR_ON_MANAGER_START | CLEAR_ON_IGNITION_ON, BOOL}},
     {"Version", {PERSISTENT, STRING}},
     {"PachyPilotLateralTest", {PERSISTENT, BOOL, "0"}},
+    {"PachyPilotSelectedVehicle", {PERSISTENT, STRING}},
     {"PachyPilotStockAccTest", {PERSISTENT, BOOL, "0"}},
     {"jvePilot.settings.accEco", {PERSISTENT, INT, "1"}},
     {"jvePilot.settings.autoFollow", {PERSISTENT, BOOL, "1"}},

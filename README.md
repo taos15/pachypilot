@@ -23,7 +23,7 @@
 
 ## What PachyPilot is
 
-PachyPilot builds on [openpilot](https://github.com/commaai/openpilot) and targets exactly one vehicle: the **2025 Chrysler Pacifica PHEV with factory Adaptive Cruise Control**. On this car, upstream openpilot steers and leaves throttle and brakes to the stock OEM ACC.
+PachyPilot builds on [openpilot](https://github.com/commaai/openpilot). Its release and hardware-validation target is the **2025 Chrysler Pacifica PHEV with factory Adaptive Cruise Control**. On this car, upstream openpilot steers and leaves throttle and brakes to the stock OEM ACC. The code keys on the native Pacifica Hybrid platform rather than on model year; that is not a validation claim for any year. See [Vehicle identification](docs/pachypilot/features.md#vehicle-identification).
 
 PachyPilot's baseline is upstream openpilot commit `825e2ae25` (openpilot 0.11.3), and the `dev` branch keeps upstream's full history.
 

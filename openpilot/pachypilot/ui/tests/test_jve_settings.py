@@ -6,10 +6,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from opendbc.car.chrysler.values import CAR
 from opendbc.car.structs import car
 
 KEY = "jvePilot.settings.blindspotHighlight"
 ECO_KEY = "jvePilot.settings.accEco"
+SELECTION_KEY = "PachyPilotSelectedVehicle"
 POLICY_KEYS = {
   "jvePilot.settings.accEco": ["PERSISTENT", "INT", '"1"'],
   "jvePilot.settings.autoFollow": ["PERSISTENT", "BOOL", '"1"'],
@@ -50,18 +52,31 @@ class FakeEcoParams:
     return self.default
 
 
-def make_policy_cp(model_year="S"):
+class FakeSelectionParams:
+  def __init__(self, value=None):
+    self.value = value
+
+  def get(self, key):
+    assert key == SELECTION_KEY
+    return self.value
+
+  def get_default_value(self, key):
+    assert key == SELECTION_KEY
+    return None
+
+
+def make_policy_cp(activation_evidence=True, platform=CAR.CHRYSLER_PACIFICA_2019_HYBRID, source=None):
   cp = car.CarParams.new_message()
-  cp.carFingerprint = "CHRYSLER_PACIFICA_2019_HYBRID"
+  cp.carFingerprint = platform
   cp.brand = "chrysler"
   cp.pcmCruise = True
-  cp.fingerprintSource = car.CarParams.FingerprintSource.fw
-  cp.carVin = f"2C4RC1N70{model_year}R000000"
-  fw = cp.init("carFw", 2)
-  fw[0].ecu = car.CarParams.Ecu.eps
-  fw[0].fwVersion = b"test EPS"
-  fw[1].ecu = car.CarParams.Ecu.fwdRadar
-  fw[1].fwVersion = b"test radar"
+  cp.fingerprintSource = source or (car.CarParams.FingerprintSource.fw if activation_evidence else car.CarParams.FingerprintSource.can)
+  if activation_evidence:
+    fw = cp.init("carFw", 2)
+    fw[0].ecu = car.CarParams.Ecu.eps
+    fw[0].fwVersion = b"test EPS"
+    fw[1].ecu = car.CarParams.Ecu.fwdRadar
+    fw[1].fwVersion = b"test radar"
   return cp.as_reader()
 
 
@@ -80,6 +95,7 @@ class TestParamRegistration(unittest.TestCase):
         entries = re.findall(r'\{"' + re.escape(key) + r'", \{([^}]*)\}\}', header)
         self.assertEqual(len(entries), 1)
         self.assertEqual([part.strip() for part in entries[0].split(",")], expected)
+
   def test_experimental_activation_keys_remain_default_off(self):
     header = (Path(__file__).parents[3] / "common" / "params_keys.h").read_text()
     for key in ACTIVATION_KEYS:
@@ -87,6 +103,12 @@ class TestParamRegistration(unittest.TestCase):
         entries = re.findall(r'\{"' + re.escape(key) + r'", \{([^}]*)\}\}', header)
         self.assertEqual(len(entries), 1)
         self.assertEqual([part.strip() for part in entries[0].split(",")], ["PERSISTENT", "BOOL", '"0"'])
+
+  def test_vehicle_selection_is_persistent_string_without_a_default_override(self):
+    header = (Path(__file__).parents[3] / "common" / "params_keys.h").read_text()
+    entries = re.findall(r'\{"' + SELECTION_KEY + r'", \{([^}]*)\}\}', header)
+    self.assertEqual(len(entries), 1)
+    self.assertEqual([part.strip() for part in entries[0].split(",")], ["PERSISTENT", "STRING"])
 
 
 class TestStockAccPolicySettings(unittest.TestCase):
@@ -103,35 +125,90 @@ class TestStockAccPolicySettings(unittest.TestCase):
     self.modules.stop()
     sys.modules.pop("openpilot.pachypilot.ui.jve_settings", None)
 
-  def test_capability_matches_stock_acc_candidate(self):
-    self.assertTrue(self.settings.stock_acc_policy_available(make_policy_cp()))
-    self.assertFalse(self.settings.stock_acc_policy_available(None))
-    self.assertFalse(self.settings.stock_acc_policy_available(make_policy_cp(model_year="R")))
-
-  def test_vehicle_status_and_control_gating(self):
+  def test_platform_compatibility_and_activation_evidence_are_independent(self):
+    compatible_without_evidence = make_policy_cp(activation_evidence=False)
     eligible = make_policy_cp()
-    unsupported = make_policy_cp(model_year="R")
+    unsupported = make_policy_cp(platform=CAR.CHRYSLER_PACIFICA_2020)
+    for cp in (compatible_without_evidence, eligible):
+      with self.subTest(platform=cp.carFingerprint):
+        self.assertTrue(self.settings.stock_acc_policy_available(cp))
+    self.assertFalse(self.settings.experimental_activation_available(compatible_without_evidence))
+    self.assertTrue(self.settings.experimental_activation_available(eligible))
+    for cp in (None, unsupported):
+      with self.subTest(cp=cp):
+        self.assertFalse(self.settings.stock_acc_policy_available(cp))
+        self.assertFalse(self.settings.experimental_activation_available(cp))
+
+  def test_vehicle_identification_is_separate_from_feature_status(self):
+    automatic = make_policy_cp()
+    fixed = make_policy_cp(source=car.CarParams.FingerprintSource.fixed)
+    unsupported = make_policy_cp(platform=CAR.CHRYSLER_PACIFICA_2020)
+    mock_cp = make_policy_cp(activation_evidence=False, platform="MOCK")
+
     self.assertEqual(self.settings.vehicle_status(None)[0], self.settings.VEHICLE_NOT_DETECTED_TITLE)
-    self.assertEqual(self.settings.vehicle_status(eligible)[0], self.settings.VEHICLE_ELIGIBLE_TITLE)
-    self.assertEqual(self.settings.vehicle_status(unsupported)[0], self.settings.VEHICLE_NOT_SUPPORTED_TITLE)
+    self.assertEqual(self.settings.vehicle_status(mock_cp)[0], self.settings.VEHICLE_NOT_RECOGNIZED_TITLE)
+    self.assertEqual(self.settings.vehicle_status(automatic)[0], "Vehicle: Pacifica Hybrid (fw)")
+    self.assertIn("native automatic result", self.settings.vehicle_status(automatic)[1])
+    self.assertNotIn("manual selection", self.settings.vehicle_status(automatic)[1])
+    self.assertEqual(self.settings.vehicle_status(fixed)[0], "Vehicle: Pacifica Hybrid (fixed)")
+    self.assertIn("fixed/manual platform source", self.settings.vehicle_status(fixed)[1])
+    self.assertEqual(self.settings.vehicle_status(unsupported)[0], "Vehicle: CHRYSLER_PACIFICA_2020 (fw)")
+
+    self.assertEqual(self.settings.feature_status(None)[0], self.settings.FEATURE_NOT_DETECTED_TITLE)
+    self.assertEqual(self.settings.feature_status(mock_cp)[0], self.settings.FEATURE_UNAVAILABLE_TITLE)
+    self.assertEqual(self.settings.feature_status(automatic)[0], self.settings.FEATURE_AVAILABLE_TITLE)
+    self.assertEqual(self.settings.feature_status(make_policy_cp(activation_evidence=False))[0], self.settings.FEATURE_UNAVAILABLE_TITLE)
+    self.assertIn("Native activation evidence", self.settings.feature_status(make_policy_cp(activation_evidence=False))[1])
+    self.assertIn("not compatible", self.settings.feature_status(unsupported)[1])
+
+  def test_policy_and_activation_control_gating(self):
+    eligible = make_policy_cp()
+    compatible_without_evidence = make_policy_cp(activation_evidence=False)
+    unsupported = make_policy_cp(platform=CAR.CHRYSLER_PACIFICA_2020)
     for cp, offroad, expected in (
       (None, True, False),
       (eligible, True, True),
       (eligible, False, False),
+      (compatible_without_evidence, True, True),
       (unsupported, True, False),
     ):
       with self.subTest(cp=cp, offroad=offroad):
         self.assertEqual(self.settings.vehicle_settings_enabled(cp, offroad), expected)
+    for cp, offroad, expected in (
+      (None, True, False),
+      (eligible, True, True),
+      (eligible, False, False),
+      (compatible_without_evidence, True, False),
+      (unsupported, True, False),
+    ):
+      with self.subTest(cp=cp, offroad=offroad):
+        self.assertEqual(self.settings.experimental_settings_enabled(cp, offroad), expected)
 
-  def test_disabled_setting_descriptions_explain_detection_and_support(self):
+  def test_disabled_setting_descriptions_explain_platform_and_evidence_guards(self):
     undetected = self.settings.setting_description("Test setting.", None)
-    unsupported = self.settings.setting_description("Test setting.", make_policy_cp(model_year="R"))
-    eligible = self.settings.setting_description("Test setting.", make_policy_cp())
+    unsupported = self.settings.setting_description("Test setting.", make_policy_cp(platform=CAR.CHRYSLER_PACIFICA_2020))
+    evidence_required = self.settings.setting_description("Test setting.", make_policy_cp(activation_evidence=False), activation=True)
+    policy_available = self.settings.setting_description("Test setting.", make_policy_cp(activation_evidence=False))
+    eligible = self.settings.setting_description("Test setting.", make_policy_cp(), activation=True)
     self.assertIn("Start the car once", undetected)
-    self.assertIn("Available only on a 2025 Pacifica Hybrid", unsupported)
+    self.assertIn("unavailable on the identified vehicle", unsupported)
+    self.assertIn("native activation evidence", evidence_required)
+    self.assertNotIn("native activation evidence", policy_available)
     self.assertNotIn("Start the car once", eligible)
-    for description in (undetected, unsupported, eligible):
+    for description in (undetected, unsupported, evidence_required, policy_available, eligible):
       self.assertIn("applies on your next drive", description)
+
+  def test_vehicle_selection_defaults_and_canonical_stored_value(self):
+    self.assertEqual(self.settings.VEHICLE_SELECTION_OPTIONS, ("Auto detect", "Pacifica Hybrid"))
+    for value in (None, "", "unknown"):
+      with self.subTest(value=value):
+        params = FakeSelectionParams(value)
+        self.assertEqual(self.settings.selected_vehicle_index(params), 0)
+    params = FakeSelectionParams(CAR.CHRYSLER_PACIFICA_2019_HYBRID.value)
+    self.assertEqual(self.settings.selected_vehicle_index(params), 1)
+    self.assertEqual(self.settings.selected_vehicle_value(0), "")
+    self.assertEqual(self.settings.selected_vehicle_value(1), CAR.CHRYSLER_PACIFICA_2019_HYBRID.value)
+    self.assertIsNone(self.settings.selected_vehicle_value(2))
 
   def test_acc_eco_persisted_values_and_default(self):
     for value in (0, 1, 2, "0", "1", "2"):

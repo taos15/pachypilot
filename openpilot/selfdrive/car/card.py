@@ -20,10 +20,11 @@ from opendbc.car.fw_versions import ObdCallback
 from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.pachypilot.cruise.driver_session import FRESHNESS_NS
-from openpilot.pachypilot.cruise.live import LiveCruise, is_2025_pacifica_phev
+from openpilot.pachypilot.cruise.live import LiveCruise, has_pacifica_activation_evidence, supports_pacifica_features
 from openpilot.pachypilot.cruise.settings import AUTO_FOLLOW_PARAM, CURVE_PARAM, ECO_PARAM, STOCK_ACC_TEST_PARAM, CruiseSettings
 from openpilot.pachypilot.lateral import apply_jve_lateral_tune
 from openpilot.pachypilot.lateral_authority import LATERAL_SAFETY_FLAG, LATERAL_TEST_PARAM, message_fresh
+from openpilot.pachypilot.vehicle_selection import get_selected_vehicle
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
 
@@ -104,12 +105,14 @@ class Car:
 
       cached_params = None
       cached_params_raw = self.params.get("CarParamsCache")
-      # Experimental actuator capability requires this ignition's VIN and FW, not a prior vehicle's cache.
+      # Experimental actuator capability requires this ignition's FW, not a prior vehicle's cache.
       if cached_params_raw is not None and not (stock_acc_test or lateral_test):
         with car.CarParams.from_bytes(cached_params_raw) as _cached_params:
           cached_params = _cached_params
 
-      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params)
+      selected_vehicle = get_selected_vehicle(self.params, interfaces.keys())
+      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params,
+                        selected_vehicle=selected_vehicle)
       self.RI = interfaces[self.CI.CP.carFingerprint].RadarInterface(self.CI.CP)
       self.CP = self.CI.CP
 
@@ -131,9 +134,10 @@ class Car:
 
     self.pachypilot_lateral_test = False
     self.pachypilot_cruise = None
-    if is_2025_pacifica_phev(self.CP):
+    pacifica_controls_verified = supports_pacifica_features(self.CP) and has_pacifica_activation_evidence(self.CP)
+    if pacifica_controls_verified:
       apply_jve_lateral_tune(self.CP)
-    if not REPLAY and CI is None and (stock_acc_test or lateral_test) and is_2025_pacifica_phev(self.CP):
+    if not REPLAY and CI is None and (stock_acc_test or lateral_test) and pacifica_controls_verified:
       self.configure_pachypilot_safety(stock_acc_test, lateral_test)
 
     if self.CP.secOcRequired:

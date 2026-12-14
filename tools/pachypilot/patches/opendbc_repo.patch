@@ -2515,3 +2515,177 @@ index 0000000000000000000000000000000000000000..4b2f56ba4b884504db8c52946d05a0de
 +
 +if __name__ == "__main__":
 +  unittest.main()
+diff --git a/opendbc/car/car_helpers.py b/opendbc/car/car_helpers.py
+index 319e124f1fb4fd827cd748dbe7c4b415957a695c..302e522d45e256a151b7a6958113a802707fb33e 100644
+--- a/opendbc/car/car_helpers.py
++++ b/opendbc/car/car_helpers.py
+@@ -82,7 +82,8 @@ def can_fingerprint(can_recv: CanRecvCallable) -> tuple[str | None, dict[int, di
+
+ # **** for use live only ****
+ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multiplexing: ObdCallback,
+-                cached_params: CarParamsT | None) -> tuple[str | None, dict, str, list[CarParams.CarFw], CarParams.FingerprintSource, bool]:
++                cached_params: CarParamsT | None, selected_vehicle: str | None = None) -> tuple[str | None, dict, str, list[CarParams.CarFw],
++                                                                   CarParams.FingerprintSource, bool]:
+   fixed_fingerprint = os.environ.get('FINGERPRINT', "")
+   skip_fw_query = os.environ.get('SKIP_FW_QUERY', False)
+   disable_fw_cache = os.environ.get('DISABLE_FW_CACHE', False)
+@@ -90,7 +91,7 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
+
+   start_time = time.monotonic()
+   if not skip_fw_query:
+-    if cached_params is not None and cached_params.brand != "mock" and len(cached_params.carFw) > 0 and \
++    if selected_vehicle is None and cached_params is not None and cached_params.brand != "mock" and len(cached_params.carFw) > 0 and \
+        (cached_params.carVin != VIN_UNKNOWN or os.environ.get("REPLAY")) and not disable_fw_cache:
+       carlog.warning("Using cached CarParams")
+       vin_rx_addr, vin_rx_bus, vin = -1, -1, cached_params.carVin
+@@ -141,6 +142,19 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
+     car_fingerprint = fixed_fingerprint
+     source = CarParams.FingerprintSource.fixed
+
++  if selected_vehicle is not None:
++    valid_selection = selected_vehicle in interfaces
++    corroborated = not cached and exact_fw_match and selected_vehicle in fw_candidates
++    native_conflict = car_fingerprint is not None and car_fingerprint != selected_vehicle
++    applied = valid_selection and corroborated and car_fingerprint is None
++    if applied:
++      car_fingerprint = selected_vehicle
++      source = CarParams.FingerprintSource.fixed
++      exact_match = True
++    carlog.warning({"event": "pachypilot vehicle selection", "requested_vehicle": selected_vehicle,
++                    "valid": valid_selection, "corroborated": corroborated, "native_conflict": native_conflict,
++                    "applied": applied, "resolved_vehicle": str(car_fingerprint)})
++
+   carlog.error({"event": "fingerprinted", "car_fingerprint": str(car_fingerprint), "source": source, "fuzzy": not exact_match,
+                 "cached": cached, "fw_count": len(car_fw), "ecu_responses": list(ecu_rx_addrs), "vin_rx_addr": vin_rx_addr,
+                 "vin_rx_bus": vin_rx_bus, "fingerprints": repr(finger), "fw_query_time": fw_query_time})
+@@ -149,8 +163,9 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
+
+
+ def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multiplexing: ObdCallback, alpha_long_allowed: bool,
+-            is_release: bool, cached_params: CarParamsT | None = None):
+-  candidate, fingerprints, vin, car_fw, source, exact_match = fingerprint(can_recv, can_send, set_obd_multiplexing, cached_params)
++            is_release: bool, cached_params: CarParamsT | None = None, selected_vehicle: str | None = None):
++  candidate, fingerprints, vin, car_fw, source, exact_match = fingerprint(can_recv, can_send, set_obd_multiplexing, cached_params,
++                                                                          selected_vehicle)
+
+   if candidate is None:
+     carlog.error({"event": "car doesn't match any fingerprints", "fingerprints": repr(fingerprints)})
+diff --git a/opendbc/car/tests/test_vehicle_selection.py b/opendbc/car/tests/test_vehicle_selection.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f7c219e5de108936e68fb66a2f77480ef4cc0af
+--- /dev/null
++++ b/opendbc/car/tests/test_vehicle_selection.py
+@@ -0,0 +1,113 @@
++import os
++import unittest
++from types import SimpleNamespace
++from unittest.mock import Mock, patch
++
++from opendbc.car.car_helpers import fingerprint
++from opendbc.car.structs import CarParams
++from opendbc.car.vin import VIN_UNKNOWN
++
++PLATFORM_A = "CHRYSLER_PACIFICA_2018_HYBRID"
++PLATFORM_B = "CHRYSLER_PACIFICA_2019_HYBRID"
++
++
++class TestVehicleSelection(unittest.TestCase):
++  def run_fingerprint(self, *, selected_vehicle=None, cached_params=None, can_candidate=PLATFORM_A,
++                      exact_fw_match=True, fw_candidates=frozenset({PLATFORM_A}), env=None):
++    get_vin = Mock(return_value=(-1, -1, VIN_UNKNOWN))
++    get_fw_versions = Mock(return_value=["fresh firmware"])
++    with (patch.dict(os.environ, env or {}, clear=True),
++          patch("opendbc.car.car_helpers.get_vin", get_vin),
++          patch("opendbc.car.car_helpers.get_present_ecus", Mock(return_value=set())),
++          patch("opendbc.car.car_helpers.get_fw_versions_ordered", get_fw_versions),
++          patch("opendbc.car.car_helpers.match_fw_to_car", Mock(return_value=(exact_fw_match, set(fw_candidates)))),
++          patch("opendbc.car.car_helpers.can_fingerprint", Mock(return_value=(can_candidate, {})))):
++      result = fingerprint(Mock(return_value=[]), Mock(), Mock(), cached_params, selected_vehicle)
++    return result, get_vin, get_fw_versions
++
++  def cached_params(self):
++    return SimpleNamespace(brand="chrysler", carFw=["cached firmware"], carVin="cached VIN")
++
++  def test_exact_fw_candidate_set_disambiguates_unresolved_auto_detection(self):
++    result, _, _ = self.run_fingerprint(selected_vehicle=PLATFORM_B, can_candidate=None,
++                                        fw_candidates={PLATFORM_A, PLATFORM_B})
++    self.assertEqual(result[0], PLATFORM_B)
++    self.assertEqual(result[4], CarParams.FingerprintSource.fixed)
++    self.assertTrue(result[5])
++
++  def test_manual_selection_cannot_override_different_can_vehicle(self):
++    result, _, _ = self.run_fingerprint(selected_vehicle=PLATFORM_B, can_candidate=PLATFORM_A,
++                                        fw_candidates={PLATFORM_A, PLATFORM_B})
++    self.assertEqual(result[0], PLATFORM_A)
++    self.assertEqual(result[4], CarParams.FingerprintSource.can)
++    self.assertTrue(result[5])
++
++  def test_same_unique_exact_fw_match_keeps_native_source(self):
++    result, _, _ = self.run_fingerprint(selected_vehicle=PLATFORM_A, fw_candidates={PLATFORM_A})
++    self.assertEqual(result[0], PLATFORM_A)
++    self.assertEqual(result[4], CarParams.FingerprintSource.fw)
++    self.assertTrue(result[5])
++
++  def test_same_can_match_keeps_native_source(self):
++    result, _, _ = self.run_fingerprint(selected_vehicle=PLATFORM_A, can_candidate=PLATFORM_A,
++                                        fw_candidates={PLATFORM_A, PLATFORM_B})
++    self.assertEqual(result[0], PLATFORM_A)
++    self.assertEqual(result[4], CarParams.FingerprintSource.can)
++    self.assertTrue(result[5])
++
++  def test_fuzzy_fw_evidence_does_not_apply_manual_selection(self):
++    result, _, _ = self.run_fingerprint(selected_vehicle=PLATFORM_B, exact_fw_match=False,
++                                        fw_candidates={PLATFORM_A, PLATFORM_B})
++    self.assertEqual(result[0], PLATFORM_A)
++    self.assertEqual(result[4], CarParams.FingerprintSource.can)
++    self.assertTrue(result[5])
++
++  def test_manual_selection_not_in_fw_candidates_retains_auto_vehicle(self):
++    result, _, _ = self.run_fingerprint(selected_vehicle=PLATFORM_B, fw_candidates={PLATFORM_A})
++    self.assertEqual(result[0], PLATFORM_A)
++    self.assertEqual(result[4], CarParams.FingerprintSource.fw)
++    self.assertTrue(result[5])
++
++  def test_uncorroborated_manual_selection_retains_no_match(self):
++    result, _, _ = self.run_fingerprint(selected_vehicle=PLATFORM_B, can_candidate=None, fw_candidates=set())
++    self.assertIsNone(result[0])
++    self.assertEqual(result[4], CarParams.FingerprintSource.can)
++
++  def test_unknown_manual_selection_retains_auto_vehicle(self):
++    result, _, _ = self.run_fingerprint(selected_vehicle="NOT_A_PLATFORM", fw_candidates={PLATFORM_A})
++    self.assertEqual(result[0], PLATFORM_A)
++    self.assertEqual(result[4], CarParams.FingerprintSource.fw)
++
++  def test_manual_selection_bypasses_cached_evidence(self):
++    result, get_vin, get_fw_versions = self.run_fingerprint(selected_vehicle=PLATFORM_B,
++                                                             cached_params=self.cached_params(), can_candidate=None,
++                                                             fw_candidates={PLATFORM_A, PLATFORM_B})
++    get_vin.assert_called_once()
++    get_fw_versions.assert_called_once()
++    self.assertEqual(result[0], PLATFORM_B)
++    self.assertEqual(result[3], ["fresh firmware"])
++
++  def test_auto_detection_keeps_cached_evidence(self):
++    result, get_vin, get_fw_versions = self.run_fingerprint(cached_params=self.cached_params())
++    get_vin.assert_not_called()
++    get_fw_versions.assert_not_called()
++    self.assertEqual(result[0], PLATFORM_A)
++    self.assertEqual(result[3], ["cached firmware"])
++
++  def test_fixed_fingerprint_environment_keeps_precedence(self):
++    result, _, _ = self.run_fingerprint(selected_vehicle=PLATFORM_B, fw_candidates={PLATFORM_B},
++                                        env={"FINGERPRINT": PLATFORM_A})
++    self.assertEqual(result[0], PLATFORM_A)
++    self.assertEqual(result[4], CarParams.FingerprintSource.fixed)
++
++  def test_skip_fw_query_environment_does_not_corroborate_manual_selection(self):
++    result, get_vin, get_fw_versions = self.run_fingerprint(selected_vehicle=PLATFORM_B, fw_candidates={PLATFORM_B},
++                                                             env={"SKIP_FW_QUERY": "1"})
++    get_vin.assert_not_called()
++    get_fw_versions.assert_not_called()
++    self.assertEqual(result[0], PLATFORM_A)
++    self.assertEqual(result[4], CarParams.FingerprintSource.can)
++
++
++if __name__ == "__main__":
++  unittest.main()
